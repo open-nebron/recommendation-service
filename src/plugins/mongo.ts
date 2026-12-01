@@ -1,0 +1,191 @@
+import { MongoClient, type Collection, type Db } from 'mongodb';
+import { env } from '../config/env.js';
+
+export type RecContentType = 'post' | 'reel';
+export type InteractionType = 'like' | 'save' | 'share' | 'comment' | 'view_long';
+export type EmbeddingProvider = 'openai' | 'xenova' | 'none';
+
+export interface ContentEmbeddingDocument {
+  contentType: RecContentType;
+  contentId: string;
+  embedding: number[];
+  embeddingDim: number;
+  embeddingProvider: EmbeddingProvider;
+  hash: string;
+  updatedAt: Date;
+}
+
+export interface UserInteractionDocument {
+  userId: string;
+  contentType: RecContentType;
+  contentId: string;
+  interactionType: InteractionType;
+  weight: number;
+  at: Date;
+}
+
+export interface UserContentAffinityDocument {
+  userId: string;
+  topContentTypes: { post: number; reel: number };
+  topHashtags: Array<{ tag: string; weight: number }>;
+  topAuthors: Array<{ authorId: string; weight: number }>;
+  embedding: number[];
+  embeddingDim: number;
+  updatedAt: Date;
+}
+
+export interface UserSimilarityDocument {
+  userId: string;
+  neighbors: Array<{ userId: string; similarity: number }>;
+  updatedAt: Date;
+}
+
+export interface RecommendationCacheLogDocument {
+  userId: string;
+  endpoint: string;
+  cacheKey: string;
+  servedAt: Date;
+}
+
+export interface ContentMetadataDocument {
+  contentType: RecContentType;
+  contentId: string;
+  authorId: string;
+  title?: string | null;
+  caption?: string | null;
+  body?: string | null;
+  hashtags: string[];
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+let client: MongoClient | null = null;
+let db: Db | null = null;
+
+export async function connectMongo(
+  url: string = env.MONGO_URL
+): Promise<{ client: MongoClient; db: Db }> {
+  if (client && db) {
+    return { client, db };
+  }
+
+  client = new MongoClient(url, {
+    maxPoolSize: 20,
+    minPoolSize: 2,
+    serverSelectionTimeoutMS: 5000,
+    connectTimeoutMS: 5000,
+  });
+
+  await client.connect();
+  db = client.db();
+
+  await ensureIndexes(db);
+  return { client, db };
+}
+
+export async function ensureIndexes(database: Db): Promise<void> {
+  const contentEmbeddings = database.collection<ContentEmbeddingDocument>('content_embeddings');
+  await contentEmbeddings.createIndex(
+    { contentType: 1, contentId: 1 },
+    { unique: true, name: 'idx_content_embeddings_type_id_unique' }
+  );
+  await contentEmbeddings.createIndex(
+    { hash: 1 },
+    { name: 'idx_content_embeddings_hash' }
+  );
+
+  const userInteractions = database.collection<UserInteractionDocument>('user_interactions');
+  await userInteractions.createIndex(
+    { userId: 1, at: -1 },
+    { name: 'idx_user_interactions_user_at' }
+  );
+  await userInteractions.createIndex(
+    { contentType: 1, contentId: 1, at: -1 },
+    { name: 'idx_user_interactions_content_at' }
+  );
+  await userInteractions.createIndex(
+    { interactionType: 1, userId: 1, contentType: 1, contentId: 1 },
+    { unique: true, name: 'idx_user_interactions_unique_key' }
+  );
+  await userInteractions.createIndex(
+    { at: 1 },
+    { expireAfterSeconds: 180 * 24 * 60 * 60, name: 'idx_user_interactions_at_ttl_180d' }
+  );
+
+  const userAffinity = database.collection<UserContentAffinityDocument>('user_content_affinity');
+  await userAffinity.createIndex(
+    { userId: 1 },
+    { unique: true, name: 'idx_user_content_affinity_userId_unique' }
+  );
+
+  const userSimilarity = database.collection<UserSimilarityDocument>('user_similarity');
+  await userSimilarity.createIndex(
+    { userId: 1 },
+    { unique: true, name: 'idx_user_similarity_userId_unique' }
+  );
+
+  const cacheLog = database.collection<RecommendationCacheLogDocument>('recommendation_cache_log');
+  await cacheLog.createIndex(
+    { servedAt: 1 },
+    { expireAfterSeconds: 7 * 24 * 60 * 60, name: 'idx_recommendation_cache_log_ttl_7d' }
+  );
+
+  const contentMetadata = database.collection<ContentMetadataDocument>('content_metadata');
+  await contentMetadata.createIndex(
+    { contentType: 1, contentId: 1 },
+    { unique: true, name: 'idx_content_metadata_type_id_unique' }
+  );
+  await contentMetadata.createIndex(
+    { createdAt: -1 },
+    { name: 'idx_content_metadata_createdAt' }
+  );
+}
+
+export function getDb(): Db {
+  if (!db) {
+    throw new Error('MongoDB is not connected. Call connectMongo() first.');
+  }
+  return db;
+}
+
+export function getContentEmbeddingsCollection(database: Db = getDb()): Collection<ContentEmbeddingDocument> {
+  return database.collection<ContentEmbeddingDocument>('content_embeddings');
+}
+
+export function getUserInteractionsCollection(database: Db = getDb()): Collection<UserInteractionDocument> {
+  return database.collection<UserInteractionDocument>('user_interactions');
+}
+
+export function getUserContentAffinityCollection(database: Db = getDb()): Collection<UserContentAffinityDocument> {
+  return database.collection<UserContentAffinityDocument>('user_content_affinity');
+}
+
+export function getUserSimilarityCollection(database: Db = getDb()): Collection<UserSimilarityDocument> {
+  return database.collection<UserSimilarityDocument>('user_similarity');
+}
+
+export function getRecommendationCacheLogCollection(database: Db = getDb()): Collection<RecommendationCacheLogDocument> {
+  return database.collection<RecommendationCacheLogDocument>('recommendation_cache_log');
+}
+
+export function getContentMetadataCollection(database: Db = getDb()): Collection<ContentMetadataDocument> {
+  return database.collection<ContentMetadataDocument>('content_metadata');
+}
+
+export async function isMongoHealthy(): Promise<boolean> {
+  if (!db) return false;
+  try {
+    const res = await db.command({ ping: 1 });
+    return res.ok === 1;
+  } catch {
+    return false;
+  }
+}
+
+export async function closeMongo(): Promise<void> {
+  if (client) {
+    await client.close();
+    client = null;
+    db = null;
+  }
+}
