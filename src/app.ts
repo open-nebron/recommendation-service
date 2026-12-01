@@ -6,9 +6,14 @@ import { buildLoggerOptions } from './plugins/logging.js';
 import { registerDocs } from './plugins/docs.js';
 import { fastifyErrorHandler } from './utils/errors.js';
 import { createHealthRoutes, type HealthRouteDeps } from './modules/health/health.routes.js';
+import {
+  createRecommendationRoutes,
+} from './modules/recommendations/routes.js';
+import type { RecommendationService } from './modules/recommendations/service.js';
 
 export interface BuildAppOptions {
   healthDeps?: HealthRouteDeps;
+  recommendationService?: RecommendationService;
 }
 
 export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyInstance> {
@@ -51,6 +56,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   });
 
   await app.register(createHealthRoutes(options.healthDeps));
+  await app.register(createRecommendationRoutes(options.recommendationService));
 
   return app;
 }
