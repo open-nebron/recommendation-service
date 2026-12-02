@@ -22,6 +22,7 @@ export interface CorePostItem {
   authorId: string;
   body: string;
   imageUrl?: string | null;
+  blurhash?: string | null;
   mentions?: string[];
   hashtags: string[];
   likeCount: number;
@@ -42,6 +43,7 @@ export interface CoreReelItem {
   caption?: string | null;
   videoUrl: string;
   thumbnailUrl?: string | null;
+  blurhash?: string | null;
   duration?: number;
   hashtags: string[];
   likeCount: number;
