@@ -29,6 +29,10 @@ export interface CorePostItem {
   commentCount: number;
   saveCount: number;
   shareCount: number;
+  activeReportCount?: number;
+  uniqueCommenterCount?: number;
+  sensitive?: boolean;
+  negativeSignalsCount?: number;
   likedByViewer?: boolean;
   savedByViewer?: boolean;
   createdAt: string;
@@ -51,6 +55,10 @@ export interface CoreReelItem {
   saveCount: number;
   shareCount: number;
   viewCount: number;
+  activeReportCount?: number;
+  uniqueCommenterCount?: number;
+  sensitive?: boolean;
+  negativeSignalsCount?: number;
   likedByMe?: boolean;
   savedByViewer?: boolean;
   createdAt: string;

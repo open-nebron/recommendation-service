@@ -18,6 +18,13 @@ import {
   type CorePostItem,
   type CoreReelItem,
 } from './core-client.js';
+import {
+  computeRankingScore,
+  type ScoreBreakdown,
+  type ViewerContext,
+} from '../ranking/score.js';
+import { logExposure } from '../analytics/exposure.js';
+import { blend, type FeedCandidateInput } from './feed.js';
 
 export type FeedReason = 'following' | 'similar_interest' | 'trending' | 'discovery';
 export type UserSuggestionReason = 'followed_by_friends' | 'similar_interests' | 'popular';
@@ -27,6 +34,8 @@ export interface FeedRecommendationItem {
   content: CorePostItem | CoreReelItem;
   score: number;
   reason: FeedReason;
+  scoreBreakdown: ScoreBreakdown;
+  reasonLabel: string | null;
 }
 
 export interface FeedRecommendationResponse {
@@ -90,23 +99,6 @@ function decodeCursor(cursor?: string): FeedCursorPayload {
   } catch {
     return { offset: 0, lastSeenId: null, pool: 'blended' };
   }
-}
-
-function computeEngagementScore(item: CorePostItem | CoreReelItem): number {
-  const weighted =
-    (item.likeCount ?? 0) +
-    (item.commentCount ?? 0) * 2 +
-    (item.saveCount ?? 0) * 2 +
-    (item.shareCount ?? 0) * 3;
-  return Math.log1p(Math.max(0, weighted)) + 1;
-}
-
-function computeRecencyBoost(createdAt: string): number {
-  const createdMs = new Date(createdAt).getTime();
-  const ageHours = Number.isNaN(createdMs)
-    ? 24
-    : Math.max(0.5, (Date.now() - createdMs) / 3_600_000);
-  return 1 / Math.pow(ageHours + 2, 0.3);
 }
 
 function isViewableBy(
@@ -234,16 +226,37 @@ export class RecommendationService {
     const excludeAuthors = [userId, ...blockedSet];
     const trending = await this.coreClient.getTrending(50, excludeAuthors, userId);
 
+    const viewerContext: ViewerContext = {
+      userId,
+      followingSet,
+      topAuthors: new Map(),
+      maxAuthorWeight: 0,
+    };
+
     const combined: FeedRecommendationItem[] = [];
     for (const p of trending.posts) {
       if (!isViewableBy(p.authorId, p.isPrivate, userId, followingSet, blockedSet)) continue;
-      const score = computeEngagementScore(p) * computeRecencyBoost(p.createdAt);
-      combined.push({ contentType: 'post', content: p, score, reason: 'trending' });
+      const { score, scoreBreakdown } = computeRankingScore(p, viewerContext, 0);
+      combined.push({
+        contentType: 'post',
+        content: p,
+        score,
+        reason: 'trending',
+        scoreBreakdown,
+        reasonLabel: null,
+      });
     }
     for (const reel of trending.reels) {
       if (!isViewableBy(reel.authorId, reel.isPrivate, userId, followingSet, blockedSet)) continue;
-      const score = computeEngagementScore(reel) * computeRecencyBoost(reel.createdAt);
-      combined.push({ contentType: 'reel', content: reel, score, reason: 'trending' });
+      const { score, scoreBreakdown } = computeRankingScore(reel, viewerContext, 0);
+      combined.push({
+        contentType: 'reel',
+        content: reel,
+        score,
+        reason: 'trending',
+        scoreBreakdown,
+        reasonLabel: null,
+      });
     }
 
     combined.sort((a, b) => b.score - a.score);
@@ -265,6 +278,24 @@ export class RecommendationService {
     };
   }
 
+  private async trackFeedExposure(
+    userId: string,
+    response: FeedRecommendationResponse,
+    variant: string = 'v2'
+  ): Promise<void> {
+    if (!response.data || response.data.length === 0) return;
+    await logExposure(
+      this.redis(),
+      userId,
+      response.data.map((item) => ({
+        contentType: item.contentType,
+        contentId: item.content.id,
+        score: item.score,
+      })),
+      variant
+    );
+  }
+
   public async getFeed(
     userId: string,
     limit: number = 20,
@@ -277,12 +308,14 @@ export class RecommendationService {
     const cachedPersonalized = await this.getCacheJson<FeedRecommendationResponse>(cacheKey);
     if (cachedPersonalized) {
       await this.recordCacheMetric(true);
+      await this.trackFeedExposure(userId, cachedPersonalized, 'v2');
       return cachedPersonalized;
     }
 
     const cachedCold = await this.getCacheJson<FeedRecommendationResponse>(coldCacheKey);
     if (cachedCold) {
       await this.recordCacheMetric(true);
+      await this.trackFeedExposure(userId, cachedCold, 'v2');
       return cachedCold;
     }
 
@@ -319,6 +352,7 @@ export class RecommendationService {
         blockedSet
       );
       await this.setCacheJson(coldCacheKey, coldResponse, 600, userId, 'feed');
+      await this.trackFeedExposure(userId, coldResponse, 'v2');
       return coldResponse;
     }
 
@@ -389,63 +423,67 @@ export class RecommendationService {
       simLookup.set(`${item.contentType}:${item.contentId}`, item.sim);
     }
 
-    const candidateMap = new Map<string, FeedRecommendationItem>();
+    const topAuthors = new Map<string, number>();
+    let maxAuthorWeight = 0;
+    for (const entry of affinity.topAuthors ?? []) {
+      if (entry.authorId && entry.weight > 0) {
+        topAuthors.set(entry.authorId, entry.weight);
+        if (entry.weight > maxAuthorWeight) maxAuthorWeight = entry.weight;
+      }
+    }
 
-    const addCandidate = (
+    const viewerContext: ViewerContext = {
+      userId,
+      followingSet,
+      topAuthors,
+      maxAuthorWeight,
+    };
+
+    const rawCandidates: FeedCandidateInput[] = [];
+    const enqueueCandidate = (
       contentType: RecContentType,
       content: CorePostItem | CoreReelItem,
       reason: FeedReason,
-      poolWeight: number,
-      similarityBoost: number = 0
+      similarityScore: number = 0
     ) => {
-      const id = content.id || (contentType === 'post' ? (content as CorePostItem).postId : (content as CoreReelItem).reelId);
+      const id =
+        content.id ||
+        (contentType === 'post'
+          ? (content as CorePostItem).postId
+          : (content as CoreReelItem).reelId);
       if (!id) return;
       if (contentType === 'post' && seenPostSet.has(id)) return;
       if (contentType === 'reel' && seenReelSet.has(id)) return;
       if (!isViewableBy(content.authorId, content.isPrivate, userId, followingSet, blockedSet)) {
         return;
       }
-
-      const normalizedContent = { ...content, id };
-      const score =
-        poolWeight *
-        (1 + Math.max(0, similarityBoost)) *
-        computeEngagementScore(normalizedContent) *
-        computeRecencyBoost(normalizedContent.createdAt);
-
-      const key = `${contentType}:${id}`;
-      const existing = candidateMap.get(key);
-      if (!existing || score > existing.score) {
-        candidateMap.set(key, {
-          contentType,
-          content: normalizedContent,
-          score,
-          reason,
-        });
-      }
+      rawCandidates.push({
+        contentType,
+        content: { ...content, id },
+        reason,
+        similarityScore,
+      });
     };
 
-    const { following, similarity, trending, discovery } = runtimeCfg.feedBlend;
-
-    for (const p of poolAResult.posts) addCandidate('post', p, 'following', following);
-    for (const r of poolAResult.reels) addCandidate('reel', r, 'following', following);
+    for (const p of poolAResult.posts) enqueueCandidate('post', p, 'following');
+    for (const r of poolAResult.reels) enqueueCandidate('reel', r, 'following');
 
     for (const p of poolBContent.posts) {
       const id = p.id || p.postId;
-      addCandidate('post', p, 'similar_interest', similarity, simLookup.get(`post:${id}`) ?? 0);
+      enqueueCandidate('post', p, 'similar_interest', simLookup.get(`post:${id}`) ?? 0);
     }
     for (const r of poolBContent.reels) {
       const id = r.id || r.reelId;
-      addCandidate('reel', r, 'similar_interest', similarity, simLookup.get(`reel:${id}`) ?? 0);
+      enqueueCandidate('reel', r, 'similar_interest', simLookup.get(`reel:${id}`) ?? 0);
     }
 
-    for (const p of poolCResult.posts) addCandidate('post', p, 'trending', trending);
-    for (const r of poolCResult.reels) addCandidate('reel', r, 'trending', trending);
+    for (const p of poolCResult.posts) enqueueCandidate('post', p, 'trending');
+    for (const r of poolCResult.reels) enqueueCandidate('reel', r, 'trending');
 
-    for (const p of poolDResult.posts) addCandidate('post', p, 'discovery', discovery);
-    for (const r of poolDResult.reels) addCandidate('reel', r, 'discovery', discovery);
+    for (const p of poolDResult.posts) enqueueCandidate('post', p, 'discovery');
+    for (const r of poolDResult.reels) enqueueCandidate('reel', r, 'discovery');
 
-    const allCandidates = Array.from(candidateMap.values());
+    const allCandidates = blend(rawCandidates, viewerContext);
 
     if (allCandidates.length < 5) {
       const coldFallback = await this.buildColdStartTrending(
@@ -456,10 +494,10 @@ export class RecommendationService {
         blockedSet
       );
       await this.setCacheJson(coldCacheKey, coldFallback, 600, userId, 'feed');
+      await this.trackFeedExposure(userId, coldFallback, 'v2');
       return coldFallback;
     }
 
-    allCandidates.sort((a, b) => b.score - a.score);
     const page = allCandidates.slice(offset, offset + limit);
     const hasMore = offset + limit < allCandidates.length;
     const lastItem = page.length > 0 ? page[page.length - 1] : null;
@@ -484,6 +522,7 @@ export class RecommendationService {
       userId,
       'feed'
     );
+    await this.trackFeedExposure(userId, response, 'v2');
     return response;
   }
 
