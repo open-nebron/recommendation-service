@@ -1,6 +1,6 @@
 import type { RecContentType } from '../../plugins/mongo.js';
 
-export const DEFAULT_MMR_LAMBDA = 0.7;
+export const DEFAULT_MMR_LAMBDA = 0.65;
 export const MMR_LAMBDA_REDIS_KEY = 'rec:mmr:lambda';
 
 export interface MmrCandidate {
@@ -55,7 +55,8 @@ function contentSimilarity<T extends MmrCandidate>(
 export function mmrRerank<T extends MmrCandidate>(
   candidates: T[],
   lambda: number = DEFAULT_MMR_LAMBDA,
-  limit: number = candidates.length
+  limit: number = candidates.length,
+  options: { normalizeScores?: boolean } = {}
 ): T[] {
   if (candidates.length <= 1 || limit <= 0) {
     return candidates.slice(0, Math.max(0, limit));
@@ -63,6 +64,7 @@ export function mmrRerank<T extends MmrCandidate>(
 
   const clampedLambda = Math.max(0, Math.min(1, lambda));
   const targetCount = Math.min(limit, candidates.length);
+  const normalizeScores = options.normalizeScores !== false;
 
   let minScore = Infinity;
   let maxScore = -Infinity;
@@ -76,7 +78,11 @@ export function mmrRerank<T extends MmrCandidate>(
     .sort((a, b) => b.score - a.score)
     .map((item) => ({
       item,
-      normScore: scoreRange <= 1e-12 ? 1.0 : (item.score - minScore) / scoreRange,
+      normScore: normalizeScores
+        ? scoreRange <= 1e-12
+          ? 1.0
+          : (item.score - minScore) / scoreRange
+        : Math.max(0, Math.min(1, item.score)),
       tagSet: new Set((item.hashtags ?? []).map((h) => h.toLowerCase())),
       createdMs: new Date(item.createdAt).getTime(),
     }));

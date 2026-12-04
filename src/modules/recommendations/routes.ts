@@ -66,12 +66,14 @@ export function createRecommendationRoutes(
       },
       async (request, reply) => {
         const query = feedQuerySchema.parse(request.query ?? {});
-        const [variant, res] = await Promise.all([
-          service.getFeedVariantLabel(request.user!.userId),
-          service.getFeed(request.user!.userId, query.limit, query.before),
-        ]);
-        reply.header('X-Rec-Variant', variant);
-        return res;
+        const meta = await service.getFeedWithMeta(request.user!.userId, query.limit, query.before);
+        reply.header('Cache-Control', 'private, max-age=60, stale-while-revalidate=300');
+        reply.header('X-Rec-Variant', meta.variant);
+        if (request.user?.isAdmin) {
+          reply.header('X-Rec-Cache', meta.cacheHit ? 'hit' : 'miss');
+          reply.header('X-Rec-Debug', 'admin');
+        }
+        return meta.response;
       }
     );
 

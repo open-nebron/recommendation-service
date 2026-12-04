@@ -37,9 +37,20 @@ export async function getOrCreateTestAuthKeys(): Promise<TestAuthKeys> {
   return cachedKeys;
 }
 
-export async function createMockAccessToken(userId: string): Promise<string> {
+export async function createMockAccessToken(
+  userId: string,
+  options?: { isAdmin?: boolean; role?: string }
+): Promise<string> {
   const keys = await getOrCreateTestAuthKeys();
-  return new SignJWT({ userId, email: `${userId}@nebron.io`, sessionId: 'sess_test' })
+  const payload: Record<string, unknown> = {
+    userId,
+    email: `${userId}@nebron.io`,
+    sessionId: 'sess_test',
+  };
+  if (options?.role) payload.role = options.role;
+  if (typeof options?.isAdmin === 'boolean') payload.isAdmin = options.isAdmin;
+
+  return new SignJWT(payload)
     .setProtectedHeader({ alg: 'RS256', kid: keys.publicJwk.kid })
     .setSubject(userId)
     .setIssuer('nebron-auth')

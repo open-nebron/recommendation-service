@@ -37,14 +37,14 @@ export interface ScoredContentResult {
 }
 
 export const RANKING_WEIGHTS = {
-  velocity: 0.35,
-  quality: 0.25,
-  affinity: 0.2,
+  velocity: 0.32,
+  quality: 0.23,
+  affinity: 0.25,
   recency: 0.15,
   exploration: 0.05,
 } as const;
 
-export const DEFAULT_EXPLORATION_EPSILON = 0.1;
+export const DEFAULT_EXPLORATION_EPSILON = 0.08;
 
 function clamp01(value: number): number {
   return Math.max(0, Math.min(1, value));

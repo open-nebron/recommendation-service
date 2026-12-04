@@ -13,6 +13,8 @@ export interface AuthUser {
   userId: string;
   email?: string;
   sessionId?: string;
+  role?: string;
+  isAdmin?: boolean;
 }
 
 declare module 'fastify' {
@@ -153,6 +155,12 @@ export async function verifyAccessToken(token: string): Promise<AuthUser> {
       throw new UnauthorizedError('Token is missing user identifier (sub)');
     }
 
+    const rawRole = typeof (payload as any).role === 'string' ? (payload as any).role : undefined;
+    const isAdmin =
+      typeof (payload as any).isAdmin === 'boolean'
+        ? (payload as any).isAdmin
+        : rawRole === 'admin';
+
     return {
       userId,
       email: typeof payload.email === 'string' ? payload.email : undefined,
@@ -161,6 +169,8 @@ export async function verifyAccessToken(token: string): Promise<AuthUser> {
         : typeof (payload as any).sessionId === 'string'
           ? ((payload as any).sessionId as string)
           : undefined,
+      role: rawRole,
+      isAdmin,
     };
   } catch (err: any) {
     if (err instanceof UnauthorizedError) {

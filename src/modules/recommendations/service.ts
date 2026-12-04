@@ -27,7 +27,7 @@ import {
 } from '../ranking/score.js';
 import { logExposure } from '../analytics/exposure.js';
 import { blend, type FeedCandidateInput } from './feed.js';
-import { DEFAULT_MMR_LAMBDA, MMR_LAMBDA_REDIS_KEY } from '../ranking/mmr.js';
+import { DEFAULT_MMR_LAMBDA, MMR_LAMBDA_REDIS_KEY, mmrRerank } from '../ranking/mmr.js';
 import { loadSessionAffinity } from '../affinity/streaming.js';
 import { resolveVariantObject } from '../experiments/bucket.js';
 
@@ -48,6 +48,12 @@ export interface FeedRecommendationResponse {
   hasMore: boolean;
   cursor: string | null;
   isColdStart: boolean;
+}
+
+export interface FeedRecommendationWithMeta {
+  response: FeedRecommendationResponse;
+  cacheHit: boolean;
+  variant: string;
 }
 
 export interface UserRecommendationItem {
@@ -448,6 +454,15 @@ export class RecommendationService {
     limit: number = 20,
     cursor?: string
   ): Promise<FeedRecommendationResponse> {
+    const { response } = await this.getFeedWithMeta(userId, limit, cursor);
+    return response;
+  }
+
+  public async getFeedWithMeta(
+    userId: string,
+    limit: number = 20,
+    cursor?: string
+  ): Promise<FeedRecommendationWithMeta> {
     const cursorKey = cursor || 'first';
     const expAssignment = await this.resolveActiveFeedExperiment(userId);
     const variantPrefix = expAssignment.experimentKey
@@ -465,7 +480,11 @@ export class RecommendationService {
         experimentKey: expAssignment.experimentKey,
         variantKey: expAssignment.variantKey,
       });
-      return cachedPersonalized;
+      return {
+        response: cachedPersonalized,
+        cacheHit: true,
+        variant: expAssignment.variantTag,
+      };
     }
 
     const cachedCold = await this.getCacheJson<FeedRecommendationResponse>(coldCacheKey);
@@ -475,7 +494,11 @@ export class RecommendationService {
         experimentKey: expAssignment.experimentKey,
         variantKey: expAssignment.variantKey,
       });
-      return cachedCold;
+      return {
+        response: cachedCold,
+        cacheHit: true,
+        variant: expAssignment.variantTag,
+      };
     }
 
     await this.recordCacheMetric(false);
@@ -517,7 +540,11 @@ export class RecommendationService {
         experimentKey: expAssignment.experimentKey,
         variantKey: expAssignment.variantKey,
       });
-      return coldResponse;
+      return {
+        response: coldResponse,
+        cacheHit: false,
+        variant: expAssignment.variantTag,
+      };
     }
 
     // Fetch impressions gracefully (fallback empty if individual endpoint fails)
@@ -695,7 +722,11 @@ export class RecommendationService {
         experimentKey: expAssignment.experimentKey,
         variantKey: expAssignment.variantKey,
       });
-      return coldFallback;
+      return {
+        response: coldFallback,
+        cacheHit: false,
+        variant: expAssignment.variantTag,
+      };
     }
 
     const page = allCandidates.slice(offset, offset + limit);
@@ -726,7 +757,11 @@ export class RecommendationService {
       experimentKey: expAssignment.experimentKey,
       variantKey: expAssignment.variantKey,
     });
-    return response;
+    return {
+      response,
+      cacheHit: false,
+      variant: expAssignment.variantTag,
+    };
   }
 
   public async getUserSuggestions(
@@ -918,9 +953,10 @@ export class RecommendationService {
     const runtimeCfg = await this.getRuntimeConfig();
     const database = this.db();
 
-    const [followingIds, blockedIds] = await Promise.all([
+    const [followingIds, blockedIds, negativeSignals] = await Promise.all([
       this.coreClient.getFollowingIds(userId, 1000),
       this.coreClient.getBlockedIds(userId, 500),
+      this.loadUserNegativeSignals(userId),
     ]);
     const followingSet = new Set(followingIds);
     const blockedSet = new Set(blockedIds);
@@ -999,6 +1035,13 @@ export class RecommendationService {
       if (!isViewableBy(item.authorId, item.isPrivate, userId, followingSet, blockedSet)) {
         continue;
       }
+      if (negativeSignals.contentIds.has(id) || negativeSignals.authorIds.has(item.authorId)) {
+        continue;
+      }
+      const tags = (item.hashtags ?? []).map((t) => t.replace(/^#/, '').toLowerCase());
+      if (tags.some((t) => negativeSignals.topics.has(t))) {
+        continue;
+      }
       filtered.push({
         contentType,
         content: { ...item, id },
@@ -1006,17 +1049,33 @@ export class RecommendationService {
       });
     }
 
-    filtered.sort((a, b) => b.similarity - a.similarity);
+    const mmrLambda = await this.getMmrLambda();
+    const diversified =
+      filtered.length > 1
+        ? mmrRerank(
+            filtered.map((item) => ({
+              orig: item,
+              score: item.similarity,
+              contentType: item.contentType,
+              authorId: item.content.authorId,
+              hashtags: item.content.hashtags ?? [],
+              createdAt: item.content.createdAt,
+            })),
+            mmrLambda,
+            filtered.length,
+            { normalizeScores: false }
+          ).map((entry) => entry.orig)
+        : filtered;
 
     await this.setCacheJson(
       cacheKey,
-      { data: filtered },
+      { data: diversified },
       runtimeCfg.cacheTtlSeconds,
       userId,
       'similar-content'
     );
 
-    return { data: filtered.slice(0, limit) };
+    return { data: diversified.slice(0, limit) };
   }
 }
 

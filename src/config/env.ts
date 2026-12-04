@@ -26,7 +26,7 @@ const envSchema = z
     OPENAI_API_KEY: optionalNonEmptyString,
     EMBEDDINGS_MODEL: z.string().min(1).default('text-embedding-3-small'),
     XENOVA_MODEL: z.string().min(1).default('Xenova/all-MiniLM-L6-v2'),
-    CACHE_TTL_SECONDS: z.coerce.number().int().positive().default(300),
+    CACHE_TTL_SECONDS: z.coerce.number().int().positive().default(600),
     COLD_START_THRESHOLD: z.coerce.number().int().min(1).default(5),
   })
   .refine(

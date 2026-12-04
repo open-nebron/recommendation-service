@@ -27,6 +27,10 @@ export function generateReason(ctx: ReasonContext): string {
     return 'Because you liked similar content';
   }
 
+  if (!ctx.isFollowedAuthor && ctx.scoreBreakdown.affinity >= 0.45) {
+    return 'From creators you engage with';
+  }
+
   if (ctx.ageHours < 2) {
     return 'New from the last few hours';
   }
