@@ -47,6 +47,22 @@ export interface RecommendationCacheLogDocument {
   servedAt: Date;
 }
 
+export type NegativeSignalTargetType = 'content' | 'author' | 'topic';
+export type NegativeSignalReason =
+  | 'not_interested'
+  | 'show_fewer_like_this'
+  | 'mute_author'
+  | 'report';
+
+export interface NegativeSignalDocument {
+  _id?: unknown;
+  userId: string;
+  targetType: NegativeSignalTargetType;
+  targetId: string;
+  reason: NegativeSignalReason;
+  at: Date;
+}
+
 export interface ContentMetadataDocument {
   contentType: RecContentType;
   contentId: string;
@@ -139,6 +155,24 @@ export async function ensureIndexes(database: Db): Promise<void> {
     { createdAt: -1 },
     { name: 'idx_content_metadata_createdAt' }
   );
+
+  const negativeSignals = database.collection<NegativeSignalDocument>('negative_signals');
+  await negativeSignals.createIndex(
+    { userId: 1, targetType: 1, targetId: 1 },
+    { unique: true, name: 'idx_negative_signals_user_target_unique' }
+  );
+  await negativeSignals.createIndex(
+    { userId: 1, at: -1 },
+    { name: 'idx_negative_signals_user_at' }
+  );
+  await negativeSignals.createIndex(
+    { targetType: 1, targetId: 1, reason: 1 },
+    { name: 'idx_negative_signals_target_reason' }
+  );
+  await negativeSignals.createIndex(
+    { at: 1 },
+    { expireAfterSeconds: 180 * 24 * 60 * 60, name: 'idx_negative_signals_ttl_180d' }
+  );
 }
 
 export function getDb(): Db {
@@ -170,6 +204,10 @@ export function getRecommendationCacheLogCollection(database: Db = getDb()): Col
 
 export function getContentMetadataCollection(database: Db = getDb()): Collection<ContentMetadataDocument> {
   return database.collection<ContentMetadataDocument>('content_metadata');
+}
+
+export function getNegativeSignalsCollection(database: Db = getDb()): Collection<NegativeSignalDocument> {
+  return database.collection<NegativeSignalDocument>('negative_signals');
 }
 
 export async function isMongoHealthy(): Promise<boolean> {

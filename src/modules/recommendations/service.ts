@@ -4,6 +4,7 @@ import { env } from '../../config/env.js';
 import {
   getContentEmbeddingsCollection,
   getDb,
+  getNegativeSignalsCollection,
   getRecommendationCacheLogCollection,
   getUserContentAffinityCollection,
   getUserInteractionsCollection,
@@ -19,12 +20,12 @@ import {
   type CoreReelItem,
 } from './core-client.js';
 import {
-  computeRankingScore,
   type ScoreBreakdown,
   type ViewerContext,
 } from '../ranking/score.js';
 import { logExposure } from '../analytics/exposure.js';
 import { blend, type FeedCandidateInput } from './feed.js';
+import { DEFAULT_MMR_LAMBDA, MMR_LAMBDA_REDIS_KEY } from '../ranking/mmr.js';
 
 export type FeedReason = 'following' | 'similar_interest' | 'trending' | 'discovery';
 export type UserSuggestionReason = 'followed_by_friends' | 'similar_interests' | 'popular';
@@ -125,6 +126,14 @@ export class RecommendationService {
     this.coreClient = deps.coreClient ?? defaultCoreClient;
   }
 
+  public getDependencies(): { db?: Db; redis?: Redis; coreClient: CoreBackendClient } {
+    return {
+      db: this.dbOverride,
+      redis: this.redisOverride,
+      coreClient: this.coreClient,
+    };
+  }
+
   private db(): Db {
     return this.dbOverride ?? getDb();
   }
@@ -216,6 +225,68 @@ export class RecommendationService {
     }
   }
 
+  private async getMmrLambda(): Promise<number> {
+    const r = this.redis();
+    if (!r) return DEFAULT_MMR_LAMBDA;
+    try {
+      const raw = await r.get(MMR_LAMBDA_REDIS_KEY);
+      if (!raw) return DEFAULT_MMR_LAMBDA;
+      const parsed = Number(raw);
+      if (!Number.isFinite(parsed)) return DEFAULT_MMR_LAMBDA;
+      return Math.max(0, Math.min(1, parsed));
+    } catch {
+      return DEFAULT_MMR_LAMBDA;
+    }
+  }
+
+  private async loadUserNegativeSignals(userId: string): Promise<{
+    contentIds: Set<string>;
+    authorIds: Set<string>;
+    topics: Set<string>;
+  }> {
+    const docs = await getNegativeSignalsCollection(this.db())
+      .find({ userId })
+      .toArray()
+      .catch(() => []);
+
+    const contentIds = new Set<string>();
+    const authorIds = new Set<string>();
+    const topics = new Set<string>();
+
+    for (const d of docs) {
+      if (d.targetType === 'content') contentIds.add(d.targetId);
+      else if (d.targetType === 'author') authorIds.add(d.targetId);
+      else if (d.targetType === 'topic') topics.add(d.targetId.replace(/^#/, '').toLowerCase());
+    }
+
+    return { contentIds, authorIds, topics };
+  }
+
+  private async loadGlobalNegativeCounts(contentIds: string[]): Promise<Map<string, number>> {
+    const counts = new Map<string, number>();
+    if (contentIds.length === 0) return counts;
+    try {
+      const rows = await getNegativeSignalsCollection(this.db())
+        .aggregate<{ _id: string; count: number }>([
+          {
+            $match: {
+              targetType: 'content',
+              targetId: { $in: contentIds },
+              reason: 'show_fewer_like_this',
+            },
+          },
+          { $group: { _id: '$targetId', count: { $sum: 1 } } },
+        ])
+        .toArray();
+      for (const row of rows) {
+        counts.set(row._id, row.count);
+      }
+    } catch {
+      // ignore aggregation fallback
+    }
+    return counts;
+  }
+
   private async buildColdStartTrending(
     userId: string,
     limit: number,
@@ -224,42 +295,57 @@ export class RecommendationService {
     blockedSet: Set<string>
   ): Promise<FeedRecommendationResponse> {
     const excludeAuthors = [userId, ...blockedSet];
-    const trending = await this.coreClient.getTrending(50, excludeAuthors, userId);
+    const [trending, negatives, mmrLambda] = await Promise.all([
+      this.coreClient.getTrending(50, excludeAuthors, userId),
+      this.loadUserNegativeSignals(userId),
+      this.getMmrLambda(),
+    ]);
+
+    const candidateIds = [
+      ...trending.posts.map((p) => p.id || p.postId),
+      ...trending.reels.map((r) => r.id || r.reelId),
+    ].filter(Boolean);
+    const globalNegMap = await this.loadGlobalNegativeCounts(candidateIds);
 
     const viewerContext: ViewerContext = {
       userId,
       followingSet,
       topAuthors: new Map(),
       maxAuthorWeight: 0,
+      negativeSignaledContent: negatives.contentIds,
+      negativeSignaledAuthors: negatives.authorIds,
+      negativeSignaledTopics: negatives.topics,
     };
 
-    const combined: FeedRecommendationItem[] = [];
+    const rawCandidates: FeedCandidateInput[] = [];
     for (const p of trending.posts) {
       if (!isViewableBy(p.authorId, p.isPrivate, userId, followingSet, blockedSet)) continue;
-      const { score, scoreBreakdown } = computeRankingScore(p, viewerContext, 0);
-      combined.push({
+      const id = p.id || p.postId;
+      rawCandidates.push({
         contentType: 'post',
-        content: p,
-        score,
+        content: {
+          ...p,
+          id,
+          negativeSignalsCount: Math.max(p.negativeSignalsCount ?? 0, globalNegMap.get(id) ?? 0),
+        },
         reason: 'trending',
-        scoreBreakdown,
-        reasonLabel: null,
       });
     }
     for (const reel of trending.reels) {
       if (!isViewableBy(reel.authorId, reel.isPrivate, userId, followingSet, blockedSet)) continue;
-      const { score, scoreBreakdown } = computeRankingScore(reel, viewerContext, 0);
-      combined.push({
+      const id = reel.id || reel.reelId;
+      rawCandidates.push({
         contentType: 'reel',
-        content: reel,
-        score,
+        content: {
+          ...reel,
+          id,
+          negativeSignalsCount: Math.max(reel.negativeSignalsCount ?? 0, globalNegMap.get(id) ?? 0),
+        },
         reason: 'trending',
-        scoreBreakdown,
-        reasonLabel: null,
       });
     }
 
-    combined.sort((a, b) => b.score - a.score);
+    const combined = blend(rawCandidates, viewerContext, { epsilon: 0, mmrLambda });
     const page = combined.slice(offset, offset + limit);
     const hasMore = offset + limit < combined.length;
     const lastItem = page.length > 0 ? page[page.length - 1] : null;
@@ -432,11 +518,19 @@ export class RecommendationService {
       }
     }
 
+    const [negatives, mmrLambda] = await Promise.all([
+      this.loadUserNegativeSignals(userId),
+      this.getMmrLambda(),
+    ]);
+
     const viewerContext: ViewerContext = {
       userId,
       followingSet,
       topAuthors,
       maxAuthorWeight,
+      negativeSignaledContent: negatives.contentIds,
+      negativeSignaledAuthors: negatives.authorIds,
+      negativeSignaledTopics: negatives.topics,
     };
 
     const rawCandidates: FeedCandidateInput[] = [];
@@ -483,7 +577,19 @@ export class RecommendationService {
     for (const p of poolDResult.posts) enqueueCandidate('post', p, 'discovery');
     for (const r of poolDResult.reels) enqueueCandidate('reel', r, 'discovery');
 
-    const allCandidates = blend(rawCandidates, viewerContext);
+    const candidateIds = rawCandidates.map((c) => c.content.id);
+    const globalNegMap = await this.loadGlobalNegativeCounts(candidateIds);
+    for (const cand of rawCandidates) {
+      const negCount = globalNegMap.get(cand.content.id) ?? 0;
+      if (negCount > 0) {
+        cand.content = {
+          ...cand.content,
+          negativeSignalsCount: Math.max(cand.content.negativeSignalsCount ?? 0, negCount),
+        };
+      }
+    }
+
+    const allCandidates = blend(rawCandidates, viewerContext, { mmrLambda });
 
     if (allCandidates.length < 5) {
       const coldFallback = await this.buildColdStartTrending(

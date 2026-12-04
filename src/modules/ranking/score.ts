@@ -14,6 +14,8 @@ export interface ViewerContext {
   maxAuthorWeight: number;
   interactedAuthors?: Set<string>;
   negativeSignaledAuthors?: Set<string>;
+  negativeSignaledContent?: Set<string>;
+  negativeSignaledTopics?: Set<string>;
 }
 
 export interface ScoreBreakdown {

@@ -10,6 +10,7 @@ import {
   createRecommendationRoutes,
 } from './modules/recommendations/routes.js';
 import { createAdminRoutes } from './modules/admin/routes.js';
+import { createFeedbackRoutes } from './modules/feedback/routes.js';
 import type { RecommendationService } from './modules/recommendations/service.js';
 
 export interface BuildAppOptions {
@@ -58,6 +59,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
 
   await app.register(createHealthRoutes(options.healthDeps));
   await app.register(createRecommendationRoutes(options.recommendationService));
+  await app.register(
+    createFeedbackRoutes(options.recommendationService?.getDependencies() ?? {})
+  );
   await app.register(createAdminRoutes(options.recommendationService));
 
   return app;

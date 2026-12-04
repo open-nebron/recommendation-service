@@ -384,6 +384,17 @@ export async function handleRecommendationEvent(
       return true;
     }
 
+    case 'core.rec.feedback': {
+      if (data.userId && redis) {
+        const uid = String(data.userId);
+        await Promise.all([
+          deleteKeysByPattern(redis, `feed:${uid}:*`),
+          deleteKeysByPattern(redis, `users:${uid}*`),
+        ]);
+      }
+      return true;
+    }
+
     default:
       return true;
   }

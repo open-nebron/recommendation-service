@@ -388,7 +388,7 @@ describe('Ranking v2 (REC2-1)', () => {
       expect(['post', 'reel']).toContain(item.contentType);
       expect(typeof item.score).toBe('number');
       expect(['following', 'similar_interest', 'trending', 'discovery']).toContain(item.reason);
-      expect(item.reasonLabel).toBeNull();
+      expect(item.reasonLabel === null || typeof item.reasonLabel === 'string').toBe(true);
       expect(item.scoreBreakdown).toEqual(
         expect.objectContaining({
           velocity: expect.any(Number),

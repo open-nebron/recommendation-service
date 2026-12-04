@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type { RecContentType } from '../../plugins/mongo.js';
 import type { CorePostItem, CoreReelItem } from './core-client.js';
 import {
@@ -6,6 +7,8 @@ import {
   type ScoreBreakdown,
   type ViewerContext,
 } from '../ranking/score.js';
+import { DEFAULT_MMR_LAMBDA, mmrRerank } from '../ranking/mmr.js';
+import { generateReason } from '../ranking/reason.js';
 
 export type FeedReason = 'following' | 'similar_interest' | 'trending' | 'discovery';
 
@@ -27,6 +30,9 @@ export interface BlendedFeedItem {
 
 export interface BlendFeedOptions {
   epsilon?: number;
+  mmrLambda?: number;
+  applyMmr?: boolean;
+  limit?: number;
   randomFn?: () => number;
   nowMs?: number;
 }
@@ -38,9 +44,34 @@ const REASON_PRIORITY: Record<FeedReason, number> = {
   discovery: 1,
 };
 
+function hasBlockedTopic(
+  hashtags: string[] | undefined,
+  blockedTopics: Set<string> | undefined
+): boolean {
+  if (!blockedTopics || blockedTopics.size === 0 || !hashtags || hashtags.length === 0) {
+    return false;
+  }
+  return hashtags.some((t) => blockedTopics.has(t.replace(/^#/, '').toLowerCase()));
+}
+
+function deterministicExploreSample(
+  userId: string,
+  contentType: RecContentType,
+  contentId: string,
+  nowMs: number
+): number {
+  const bucket = Math.floor(nowMs / 3_600_000);
+  const digest = crypto
+    .createHash('sha256')
+    .update(`${userId}:${contentType}:${contentId}:${bucket}`)
+    .digest();
+  const num = digest.readUInt32BE(0);
+  return (num % 10000) / 10000;
+}
+
 /**
- * Deduplicates candidates (preserving highest-priority pool reason), applies Ranking v2
- * multi-signal scoring + epsilon-greedy exploration, and sorts descending by score.
+ * Deduplicates candidates, filters negative signals, applies Ranking v2 scoring,
+ * populates human-readable reason labels, and reranks with MMR for diversity.
  */
 export function blend(
   candidates: FeedCandidateInput[],
@@ -48,7 +79,8 @@ export function blend(
   options: BlendFeedOptions = {}
 ): BlendedFeedItem[] {
   const epsilon = options.epsilon ?? DEFAULT_EXPLORATION_EPSILON;
-  const randomFn = options.randomFn ?? Math.random;
+  const mmrLambda = options.mmrLambda ?? DEFAULT_MMR_LAMBDA;
+  const applyMmr = options.applyMmr ?? true;
   const nowMs = options.nowMs ?? Date.now();
 
   const deduped = new Map<string, FeedCandidateInput>();
@@ -60,7 +92,9 @@ export function blend(
         : (candidate.content as CoreReelItem).reelId);
     if (!id) continue;
 
-    if (viewerContext.negativeSignaledAuthors?.has(candidate.content.authorId)) {
+    if (viewerContext.negativeSignaledContent?.has(id)) continue;
+    if (viewerContext.negativeSignaledAuthors?.has(candidate.content.authorId)) continue;
+    if (hasBlockedTopic(candidate.content.hashtags, viewerContext.negativeSignaledTopics)) {
       continue;
     }
 
@@ -81,25 +115,92 @@ export function blend(
     }
   }
 
-  const scoredItems: BlendedFeedItem[] = [];
+  const intermediate: Array<{
+    contentType: RecContentType;
+    content: CorePostItem | CoreReelItem;
+    score: number;
+    reason: FeedReason;
+    scoreBreakdown: ScoreBreakdown;
+    similarityScore: number;
+    authorId: string;
+    hashtags: string[];
+    createdAt: string;
+  }> = [];
+
   for (const item of deduped.values()) {
-    const explore = epsilon > 0 && randomFn() < epsilon ? 1.0 : 0;
+    const sample = options.randomFn
+      ? options.randomFn()
+      : deterministicExploreSample(viewerContext.userId, item.contentType, item.content.id, nowMs);
+    const explore = epsilon > 0 && sample < epsilon ? 1.0 : 0;
     const { score, scoreBreakdown } = computeRankingScore(
       item.content,
       viewerContext,
       explore,
       nowMs
     );
-    scoredItems.push({
+    intermediate.push({
       contentType: item.contentType,
       content: item.content,
       score,
       reason: item.reason,
       scoreBreakdown,
-      reasonLabel: null,
+      similarityScore: item.similarityScore ?? 0,
+      authorId: item.content.authorId,
+      hashtags: item.content.hashtags ?? [],
+      createdAt: item.content.createdAt,
     });
   }
 
-  scoredItems.sort((a, b) => b.score - a.score);
-  return scoredItems;
+  if (intermediate.length === 0) {
+    return [];
+  }
+
+  const byVelocityAsc = [...intermediate]
+    .map((x, idx) => ({ idx, v: x.scoreBreakdown.velocity }))
+    .sort((a, b) => a.v - b.v);
+  const velocityPercentiles = new Array<number>(intermediate.length).fill(0);
+  const denom = Math.max(1, byVelocityAsc.length - 1);
+  for (let rank = 0; rank < byVelocityAsc.length; rank += 1) {
+    const entry = byVelocityAsc[rank];
+    velocityPercentiles[entry.idx] =
+      byVelocityAsc.length === 1
+        ? intermediate[entry.idx].scoreBreakdown.velocity
+        : entry.v > 0
+          ? rank / denom
+          : 0;
+  }
+
+  const labeled = intermediate.map((entry, idx) => {
+    const createdMs = new Date(entry.createdAt).getTime();
+    const ageHours = Number.isNaN(createdMs)
+      ? 24
+      : Math.max(0, (nowMs - createdMs) / 3_600_000);
+    const reasonLabel = generateReason({
+      reason: entry.reason,
+      isFollowedAuthor: viewerContext.followingSet.has(entry.authorId),
+      scoreBreakdown: entry.scoreBreakdown,
+      similarityScore: entry.similarityScore,
+      velocityPercentile: velocityPercentiles[idx],
+      ageHours,
+    });
+
+    return {
+      ...entry,
+      reasonLabel,
+    };
+  });
+
+  const rerankLimit = options.limit ?? labeled.length;
+  const reranked = applyMmr
+    ? mmrRerank(labeled, mmrLambda, rerankLimit)
+    : [...labeled].sort((a, b) => b.score - a.score).slice(0, rerankLimit);
+
+  return reranked.map((item) => ({
+    contentType: item.contentType,
+    content: item.content,
+    score: item.score,
+    reason: item.reason,
+    scoreBreakdown: item.scoreBreakdown,
+    reasonLabel: item.reasonLabel,
+  }));
 }
