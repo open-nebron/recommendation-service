@@ -15,6 +15,8 @@ export interface ExposureLogPayload {
   userId: string;
   items: ExposureItemEntry[];
   variant: string;
+  experimentKey?: string;
+  variantKey?: string;
   at: string;
 }
 
@@ -26,7 +28,8 @@ export async function logExposure(
   userId: string,
   items: Array<{ contentType: RecContentType; contentId: string; score: number }>,
   variant: string = 'v2',
-  now: Date = new Date()
+  now: Date = new Date(),
+  experimentMeta?: { experimentKey?: string; variantKey?: string }
 ): Promise<string | null> {
   if (!redis || items.length === 0) {
     return null;
@@ -44,6 +47,8 @@ export async function logExposure(
     userId,
     items: mappedItems,
     variant,
+    ...(experimentMeta?.experimentKey ? { experimentKey: experimentMeta.experimentKey } : {}),
+    ...(experimentMeta?.variantKey ? { variantKey: experimentMeta.variantKey } : {}),
     at,
   };
 

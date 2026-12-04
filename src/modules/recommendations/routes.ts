@@ -64,9 +64,14 @@ export function createRecommendationRoutes(
           },
         },
       },
-      async (request) => {
+      async (request, reply) => {
         const query = feedQuerySchema.parse(request.query ?? {});
-        return service.getFeed(request.user!.userId, query.limit, query.before);
+        const [variant, res] = await Promise.all([
+          service.getFeedVariantLabel(request.user!.userId),
+          service.getFeed(request.user!.userId, query.limit, query.before),
+        ]);
+        reply.header('X-Rec-Variant', variant);
+        return res;
       }
     );
 

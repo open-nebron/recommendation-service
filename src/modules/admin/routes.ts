@@ -17,6 +17,7 @@ import { runComputeEmbeddingsJob } from '../../jobs/compute-embeddings.js';
 import { runUpdateUserAffinityJob } from '../../jobs/update-user-affinity.js';
 import { runAffinityFlushJob } from '../../jobs/affinity-flush.js';
 import { runUpdateUserSimilarityJob } from '../../jobs/update-user-similarity.js';
+import { runExperimentRollupJob } from '../../jobs/experiment-rollup.js';
 
 function createRateLimiter(keyPrefix: string, limit: number, windowSeconds: number = 60) {
   return async (request: FastifyRequest, reply: FastifyReply) => {
@@ -59,7 +60,7 @@ const cacheInvalidateSchema = z.object({
 });
 
 const jobRunSchema = z.object({
-  job: z.enum(['affinity', 'affinity_flush', 'similarity', 'embeddings']),
+  job: z.enum(['affinity', 'affinity_flush', 'similarity', 'embeddings', 'experiment_rollup']),
 });
 
 const previewQuerySchema = z.object({
@@ -220,6 +221,10 @@ export function createAdminRoutes(
         } else if (body.job === 'similarity') {
           void runUpdateUserSimilarityJob().catch((err) => {
             console.error('[AdminJob] similarity failed:', err);
+          });
+        } else if (body.job === 'experiment_rollup') {
+          void runExperimentRollupJob().catch((err) => {
+            console.error('[AdminJob] experiment_rollup failed:', err);
           });
         } else {
           void runComputeEmbeddingsJob().catch((err) => {

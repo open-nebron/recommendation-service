@@ -4,6 +4,7 @@ import type { CorePostItem, CoreReelItem } from './core-client.js';
 import {
   computeRankingScore,
   DEFAULT_EXPLORATION_EPSILON,
+  type RankingWeightsConfig,
   type ScoreBreakdown,
   type ViewerContext,
 } from '../ranking/score.js';
@@ -35,6 +36,7 @@ export interface BlendFeedOptions {
   limit?: number;
   randomFn?: () => number;
   nowMs?: number;
+  blendWeights?: Partial<RankingWeightsConfig>;
 }
 
 const REASON_PRIORITY: Record<FeedReason, number> = {
@@ -136,7 +138,8 @@ export function blend(
       item.content,
       viewerContext,
       explore,
-      nowMs
+      nowMs,
+      options.blendWeights
     );
     intermediate.push({
       contentType: item.contentType,

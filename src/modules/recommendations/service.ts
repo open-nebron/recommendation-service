@@ -4,6 +4,7 @@ import { env } from '../../config/env.js';
 import {
   getContentEmbeddingsCollection,
   getDb,
+  getExperimentsCollection,
   getNegativeSignalsCollection,
   getRecommendationCacheLogCollection,
   getUserContentAffinityCollection,
@@ -20,6 +21,7 @@ import {
   type CoreReelItem,
 } from './core-client.js';
 import {
+  type RankingWeightsConfig,
   type ScoreBreakdown,
   type ViewerContext,
 } from '../ranking/score.js';
@@ -27,6 +29,7 @@ import { logExposure } from '../analytics/exposure.js';
 import { blend, type FeedCandidateInput } from './feed.js';
 import { DEFAULT_MMR_LAMBDA, MMR_LAMBDA_REDIS_KEY } from '../ranking/mmr.js';
 import { loadSessionAffinity } from '../affinity/streaming.js';
+import { resolveVariantObject } from '../experiments/bucket.js';
 
 export type FeedReason = 'following' | 'similar_interest' | 'trending' | 'discovery';
 export type UserSuggestionReason = 'followed_by_friends' | 'similar_interests' | 'popular';
@@ -226,6 +229,53 @@ export class RecommendationService {
     }
   }
 
+  private async resolveActiveFeedExperiment(userId: string): Promise<{
+    experimentKey?: string;
+    variantKey?: string;
+    variantTag: string;
+    mmrLambda?: number;
+    epsilon?: number;
+    blendWeights?: Partial<RankingWeightsConfig>;
+    cacheTtlSeconds?: number;
+  }> {
+    try {
+      const running = await getExperimentsCollection(this.db())
+        .find({ status: 'running' })
+        .sort({ startedAt: 1, createdAt: 1 })
+        .toArray();
+      if (running.length === 0) {
+        return { variantTag: 'v2' };
+      }
+
+      const exp = running[0];
+      const assigned = resolveVariantObject(userId, exp);
+      if (!assigned) {
+        return { variantTag: 'v2' };
+      }
+
+      const cfg = (assigned.config ?? {}) as Record<string, any>;
+      return {
+        experimentKey: exp.key,
+        variantKey: assigned.key,
+        variantTag: `${exp.key}:${assigned.key}`,
+        mmrLambda: typeof cfg.mmrLambda === 'number' ? cfg.mmrLambda : undefined,
+        epsilon: typeof cfg.epsilon === 'number' ? cfg.epsilon : undefined,
+        blendWeights:
+          cfg.blendWeights && typeof cfg.blendWeights === 'object'
+            ? (cfg.blendWeights as Partial<RankingWeightsConfig>)
+            : undefined,
+        cacheTtlSeconds: typeof cfg.cacheTtlSeconds === 'number' ? cfg.cacheTtlSeconds : undefined,
+      };
+    } catch {
+      return { variantTag: 'v2' };
+    }
+  }
+
+  public async getFeedVariantLabel(userId: string): Promise<string> {
+    const resolved = await this.resolveActiveFeedExperiment(userId);
+    return resolved.variantTag;
+  }
+
   private async getMmrLambda(): Promise<number> {
     const r = this.redis();
     if (!r) return DEFAULT_MMR_LAMBDA;
@@ -293,14 +343,17 @@ export class RecommendationService {
     limit: number,
     offset: number,
     followingSet: Set<string>,
-    blockedSet: Set<string>
+    blockedSet: Set<string>,
+    mmrLambdaOverride?: number,
+    blendWeights?: Partial<RankingWeightsConfig>
   ): Promise<FeedRecommendationResponse> {
     const excludeAuthors = [userId, ...blockedSet];
-    const [trending, negatives, mmrLambda] = await Promise.all([
+    const [trending, negatives, baseMmrLambda] = await Promise.all([
       this.coreClient.getTrending(50, excludeAuthors, userId),
       this.loadUserNegativeSignals(userId),
       this.getMmrLambda(),
     ]);
+    const mmrLambda = mmrLambdaOverride ?? baseMmrLambda;
 
     const candidateIds = [
       ...trending.posts.map((p) => p.id || p.postId),
@@ -346,7 +399,11 @@ export class RecommendationService {
       });
     }
 
-    const combined = blend(rawCandidates, viewerContext, { epsilon: 0, mmrLambda });
+    const combined = blend(rawCandidates, viewerContext, {
+      epsilon: 0,
+      mmrLambda,
+      blendWeights,
+    });
     const page = combined.slice(offset, offset + limit);
     const hasMore = offset + limit < combined.length;
     const lastItem = page.length > 0 ? page[page.length - 1] : null;
@@ -368,7 +425,8 @@ export class RecommendationService {
   private async trackFeedExposure(
     userId: string,
     response: FeedRecommendationResponse,
-    variant: string = 'v2'
+    variant: string = 'v2',
+    experimentMeta?: { experimentKey?: string; variantKey?: string }
   ): Promise<void> {
     if (!response.data || response.data.length === 0) return;
     await logExposure(
@@ -379,7 +437,9 @@ export class RecommendationService {
         contentId: item.content.id,
         score: item.score,
       })),
-      variant
+      variant,
+      new Date(),
+      experimentMeta
     );
   }
 
@@ -389,20 +449,32 @@ export class RecommendationService {
     cursor?: string
   ): Promise<FeedRecommendationResponse> {
     const cursorKey = cursor || 'first';
-    const cacheKey = `feed:${userId}:${cursorKey}`;
-    const coldCacheKey = cursor ? `feed:${userId}:coldstart:${cursor}` : `feed:${userId}:coldstart`;
+    const expAssignment = await this.resolveActiveFeedExperiment(userId);
+    const variantPrefix = expAssignment.experimentKey
+      ? `exp:${expAssignment.experimentKey}:${expAssignment.variantKey}:`
+      : '';
+    const cacheKey = `feed:${userId}:${variantPrefix}${cursorKey}`;
+    const coldCacheKey = cursor
+      ? `feed:${userId}:${variantPrefix}coldstart:${cursor}`
+      : `feed:${userId}:${variantPrefix}coldstart`;
 
     const cachedPersonalized = await this.getCacheJson<FeedRecommendationResponse>(cacheKey);
     if (cachedPersonalized) {
       await this.recordCacheMetric(true);
-      await this.trackFeedExposure(userId, cachedPersonalized, 'v2');
+      await this.trackFeedExposure(userId, cachedPersonalized, expAssignment.variantTag, {
+        experimentKey: expAssignment.experimentKey,
+        variantKey: expAssignment.variantKey,
+      });
       return cachedPersonalized;
     }
 
     const cachedCold = await this.getCacheJson<FeedRecommendationResponse>(coldCacheKey);
     if (cachedCold) {
       await this.recordCacheMetric(true);
-      await this.trackFeedExposure(userId, cachedCold, 'v2');
+      await this.trackFeedExposure(userId, cachedCold, expAssignment.variantTag, {
+        experimentKey: expAssignment.experimentKey,
+        variantKey: expAssignment.variantKey,
+      });
       return cachedCold;
     }
 
@@ -436,10 +508,15 @@ export class RecommendationService {
         limit,
         offset,
         followingSet,
-        blockedSet
+        blockedSet,
+        expAssignment.mmrLambda,
+        expAssignment.blendWeights
       );
       await this.setCacheJson(coldCacheKey, coldResponse, 600, userId, 'feed');
-      await this.trackFeedExposure(userId, coldResponse, 'v2');
+      await this.trackFeedExposure(userId, coldResponse, expAssignment.variantTag, {
+        experimentKey: expAssignment.experimentKey,
+        variantKey: expAssignment.variantKey,
+      });
       return coldResponse;
     }
 
@@ -596,7 +673,12 @@ export class RecommendationService {
       }
     }
 
-    const allCandidates = blend(rawCandidates, viewerContext, { mmrLambda });
+    const effectiveMmrLambda = expAssignment.mmrLambda ?? mmrLambda;
+    const allCandidates = blend(rawCandidates, viewerContext, {
+      mmrLambda: effectiveMmrLambda,
+      epsilon: expAssignment.epsilon,
+      blendWeights: expAssignment.blendWeights,
+    });
 
     if (allCandidates.length < 5) {
       const coldFallback = await this.buildColdStartTrending(
@@ -604,10 +686,15 @@ export class RecommendationService {
         limit,
         offset,
         followingSet,
-        blockedSet
+        blockedSet,
+        expAssignment.mmrLambda,
+        expAssignment.blendWeights
       );
       await this.setCacheJson(coldCacheKey, coldFallback, 600, userId, 'feed');
-      await this.trackFeedExposure(userId, coldFallback, 'v2');
+      await this.trackFeedExposure(userId, coldFallback, expAssignment.variantTag, {
+        experimentKey: expAssignment.experimentKey,
+        variantKey: expAssignment.variantKey,
+      });
       return coldFallback;
     }
 
@@ -631,11 +718,14 @@ export class RecommendationService {
     await this.setCacheJson(
       cacheKey,
       response,
-      runtimeCfg.cacheTtlSeconds,
+      expAssignment.cacheTtlSeconds ?? runtimeCfg.cacheTtlSeconds,
       userId,
       'feed'
     );
-    await this.trackFeedExposure(userId, response, 'v2');
+    await this.trackFeedExposure(userId, response, expAssignment.variantTag, {
+      experimentKey: expAssignment.experimentKey,
+      variantKey: expAssignment.variantKey,
+    });
     return response;
   }
 

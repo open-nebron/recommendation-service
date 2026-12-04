@@ -1,4 +1,4 @@
-import { MongoClient, type Collection, type Db } from 'mongodb';
+import { MongoClient, ObjectId, type Collection, type Db } from 'mongodb';
 import { env } from '../config/env.js';
 
 export type RecContentType = 'post' | 'reel';
@@ -61,6 +61,53 @@ export interface NegativeSignalDocument {
   targetId: string;
   reason: NegativeSignalReason;
   at: Date;
+}
+
+export type ExperimentStatus = 'draft' | 'running' | 'stopped';
+
+export interface ExperimentVariant {
+  key: string;
+  weight: number;
+  config: Record<string, unknown>;
+}
+
+export interface ExperimentDocument {
+  _id?: ObjectId;
+  key: string;
+  name: string;
+  description: string;
+  variants: ExperimentVariant[];
+  status: ExperimentStatus;
+  startedAt: Date | null;
+  stoppedAt: Date | null;
+  createdAt: Date;
+}
+
+export interface ExperimentExposureDocument {
+  _id?: ObjectId;
+  experimentKey: string;
+  variantKey: string;
+  userId: string;
+  contentType: RecContentType;
+  contentId: string;
+  at: Date;
+}
+
+export interface ExperimentMetricsDocument {
+  _id?: ObjectId;
+  experimentKey: string;
+  variantKey: string;
+  date: string;
+  exposures: number;
+  engagements: {
+    like: number;
+    comment: number;
+    share: number;
+    save: number;
+    viewLong: number;
+  };
+  uniqueEngaged: number;
+  ctr: number;
 }
 
 export interface ContentMetadataDocument {
@@ -173,6 +220,34 @@ export async function ensureIndexes(database: Db): Promise<void> {
     { at: 1 },
     { expireAfterSeconds: 180 * 24 * 60 * 60, name: 'idx_negative_signals_ttl_180d' }
   );
+
+  const experiments = database.collection<ExperimentDocument>('experiments');
+  await experiments.createIndex(
+    { key: 1 },
+    { unique: true, name: 'idx_experiments_key_unique' }
+  );
+
+  const experimentExposures =
+    database.collection<ExperimentExposureDocument>('experiment_exposures');
+  await experimentExposures.createIndex(
+    { experimentKey: 1, variantKey: 1, userId: 1, at: -1 },
+    { name: 'idx_experiment_exposures_exp_var_user_at' }
+  );
+  await experimentExposures.createIndex(
+    { userId: 1, at: -1 },
+    { name: 'idx_experiment_exposures_user_at' }
+  );
+  await experimentExposures.createIndex(
+    { at: 1 },
+    { expireAfterSeconds: 90 * 24 * 60 * 60, name: 'idx_experiment_exposures_ttl_90d' }
+  );
+
+  const experimentMetrics =
+    database.collection<ExperimentMetricsDocument>('experiment_metrics');
+  await experimentMetrics.createIndex(
+    { experimentKey: 1, variantKey: 1, date: 1 },
+    { unique: true, name: 'idx_experiment_metrics_unique' }
+  );
 }
 
 export function getDb(): Db {
@@ -208,6 +283,22 @@ export function getContentMetadataCollection(database: Db = getDb()): Collection
 
 export function getNegativeSignalsCollection(database: Db = getDb()): Collection<NegativeSignalDocument> {
   return database.collection<NegativeSignalDocument>('negative_signals');
+}
+
+export function getExperimentsCollection(database: Db = getDb()): Collection<ExperimentDocument> {
+  return database.collection<ExperimentDocument>('experiments');
+}
+
+export function getExperimentExposuresCollection(
+  database: Db = getDb()
+): Collection<ExperimentExposureDocument> {
+  return database.collection<ExperimentExposureDocument>('experiment_exposures');
+}
+
+export function getExperimentMetricsCollection(
+  database: Db = getDb()
+): Collection<ExperimentMetricsDocument> {
+  return database.collection<ExperimentMetricsDocument>('experiment_metrics');
 }
 
 export async function isMongoHealthy(): Promise<boolean> {

@@ -19,6 +19,10 @@ import {
   startUpdateUserSimilarityScheduler,
   stopUpdateUserSimilarityScheduler,
 } from './jobs/update-user-similarity.js';
+import {
+  startExperimentRollupScheduler,
+  stopExperimentRollupScheduler,
+} from './jobs/experiment-rollup.js';
 import { buildApp } from './app.js';
 
 async function bootstrap() {
@@ -66,6 +70,7 @@ async function bootstrap() {
     startUpdateUserAffinityScheduler();
     startAffinityFlushScheduler();
     startUpdateUserSimilarityScheduler();
+    startExperimentRollupScheduler();
     console.log(`[RecommendationService] Listening on http://0.0.0.0:${env.PORT}`);
     console.log(`[RecommendationService] OpenAPI Documentation available at http://0.0.0.0:${env.PORT}/docs`);
   } catch (err) {
@@ -82,6 +87,7 @@ async function bootstrap() {
         stopUpdateUserAffinityScheduler();
         stopAffinityFlushScheduler();
         stopUpdateUserSimilarityScheduler();
+        stopExperimentRollupScheduler();
         await app.close();
         await recommendationEventConsumer.stop();
         jwksService.stopBackgroundRefresh();

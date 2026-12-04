@@ -178,6 +178,14 @@ export function affinityScore(content: RankableContent, viewerContext: ViewerCon
   return clamp01(0.75 * longTerm + 0.25 * session);
 }
 
+export type RankingWeightsConfig = {
+  velocity: number;
+  quality: number;
+  affinity: number;
+  recency: number;
+  exploration: number;
+};
+
 /**
  * Multi-signal Ranking v2 scorer combining velocity, quality, affinity, recency, and exploration.
  */
@@ -185,7 +193,8 @@ export function computeRankingScore(
   content: RankableContent,
   viewerContext: ViewerContext,
   explorationBonus: number = 0,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  weightsOverride?: Partial<RankingWeightsConfig>
 ): ScoredContentResult {
   const velocity = velocityScore(content, nowMs);
   const quality = qualityScore(content);
@@ -193,12 +202,20 @@ export function computeRankingScore(
   const recency = recencyScore(content, nowMs);
   const exploration = clamp01(explorationBonus);
 
+  const weights: RankingWeightsConfig = {
+    velocity: weightsOverride?.velocity ?? RANKING_WEIGHTS.velocity,
+    quality: weightsOverride?.quality ?? RANKING_WEIGHTS.quality,
+    affinity: weightsOverride?.affinity ?? RANKING_WEIGHTS.affinity,
+    recency: weightsOverride?.recency ?? RANKING_WEIGHTS.recency,
+    exploration: weightsOverride?.exploration ?? RANKING_WEIGHTS.exploration,
+  };
+
   const score =
-    RANKING_WEIGHTS.velocity * velocity +
-    RANKING_WEIGHTS.quality * quality +
-    RANKING_WEIGHTS.affinity * affinity +
-    RANKING_WEIGHTS.recency * recency +
-    RANKING_WEIGHTS.exploration * exploration;
+    weights.velocity * velocity +
+    weights.quality * quality +
+    weights.affinity * affinity +
+    weights.recency * recency +
+    weights.exploration * exploration;
 
   return {
     score,
