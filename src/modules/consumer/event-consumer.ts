@@ -10,6 +10,7 @@ import {
   type RecContentType,
 } from '../../plugins/mongo.js';
 import { deleteKeysByPattern, getRedisClient } from '../../plugins/redis.js';
+import { updateStreamingAffinity } from '../affinity/streaming.js';
 
 export interface ParsedStreamEvent {
   id: string;
@@ -53,6 +54,7 @@ async function recordInteraction(
     interactionType: InteractionType;
     at?: Date;
     authorId?: string;
+    hashtags?: string[];
   },
   db: Db,
   redis?: Redis
@@ -94,7 +96,22 @@ async function recordInteraction(
   }
 
   if (redis) {
-    await invalidateCachesForInteraction(redis, params.userId, params.contentType, params.contentId);
+    await Promise.all([
+      updateStreamingAffinity(
+        {
+          userId: params.userId,
+          contentType: params.contentType,
+          contentId: params.contentId,
+          interactionType: params.interactionType,
+          deltaWeight: weight,
+          authorId: params.authorId,
+          hashtags: params.hashtags,
+        },
+        db,
+        redis
+      ),
+      invalidateCachesForInteraction(redis, params.userId, params.contentType, params.contentId),
+    ]);
   }
 }
 
@@ -108,7 +125,7 @@ async function removeInteraction(
   db: Db,
   redis?: Redis
 ): Promise<void> {
-  await getUserInteractionsCollection(db).deleteOne({
+  const existing = await getUserInteractionsCollection(db).findOneAndDelete({
     interactionType: params.interactionType,
     userId: params.userId,
     contentType: params.contentType,
@@ -116,7 +133,25 @@ async function removeInteraction(
   });
 
   if (redis) {
-    await invalidateCachesForInteraction(redis, params.userId, params.contentType, params.contentId);
+    const tasks: Promise<unknown>[] = [
+      invalidateCachesForInteraction(redis, params.userId, params.contentType, params.contentId),
+    ];
+    if (existing && existing.weight > 0) {
+      tasks.push(
+        updateStreamingAffinity(
+          {
+            userId: params.userId,
+            contentType: params.contentType,
+            contentId: params.contentId,
+            interactionType: params.interactionType,
+            deltaWeight: -existing.weight,
+          },
+          db,
+          redis
+        )
+      );
+    }
+    await Promise.all(tasks);
   }
 }
 
@@ -128,6 +163,7 @@ export async function invalidateCachesForInteraction(
 ): Promise<void> {
   await Promise.all([
     deleteKeysByPattern(redis, `feed:${userId}:*`),
+    deleteKeysByPattern(redis, `users:${userId}*`),
     deleteKeysByPattern(redis, `similar:${contentType}:${contentId}:*`),
   ]);
 }

@@ -91,7 +91,6 @@ describe('Diversity, Reason Labels & Negative Signals (REC2-2)', () => {
     await deleteKeysByPattern(redis, `users:${viewerId}*`);
     await deleteKeysByPattern(redis, `ratelimit:rec_feedback:${viewerId}*`);
     await redis.del(MMR_LAMBDA_REDIS_KEY).catch(() => {});
-    await redis.del('nebron.events').catch(() => {});
     await redis.quit();
     await db.dropDatabase();
     await closeMongo();

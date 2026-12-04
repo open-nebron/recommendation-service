@@ -12,6 +12,10 @@ import {
   stopUpdateUserAffinityScheduler,
 } from './jobs/update-user-affinity.js';
 import {
+  startAffinityFlushScheduler,
+  stopAffinityFlushScheduler,
+} from './jobs/affinity-flush.js';
+import {
   startUpdateUserSimilarityScheduler,
   stopUpdateUserSimilarityScheduler,
 } from './jobs/update-user-similarity.js';
@@ -60,6 +64,7 @@ async function bootstrap() {
     await app.listen({ port: env.PORT, host: '0.0.0.0' });
     startComputeEmbeddingsScheduler();
     startUpdateUserAffinityScheduler();
+    startAffinityFlushScheduler();
     startUpdateUserSimilarityScheduler();
     console.log(`[RecommendationService] Listening on http://0.0.0.0:${env.PORT}`);
     console.log(`[RecommendationService] OpenAPI Documentation available at http://0.0.0.0:${env.PORT}/docs`);
@@ -75,6 +80,7 @@ async function bootstrap() {
       try {
         stopComputeEmbeddingsScheduler();
         stopUpdateUserAffinityScheduler();
+        stopAffinityFlushScheduler();
         stopUpdateUserSimilarityScheduler();
         await app.close();
         await recommendationEventConsumer.stop();

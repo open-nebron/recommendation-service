@@ -26,6 +26,7 @@ import {
 import { logExposure } from '../analytics/exposure.js';
 import { blend, type FeedCandidateInput } from './feed.js';
 import { DEFAULT_MMR_LAMBDA, MMR_LAMBDA_REDIS_KEY } from '../ranking/mmr.js';
+import { loadSessionAffinity } from '../affinity/streaming.js';
 
 export type FeedReason = 'following' | 'similar_interest' | 'trending' | 'discovery';
 export type UserSuggestionReason = 'followed_by_friends' | 'similar_interests' | 'popular';
@@ -518,9 +519,10 @@ export class RecommendationService {
       }
     }
 
-    const [negatives, mmrLambda] = await Promise.all([
+    const [negatives, mmrLambda, sessionAffinity] = await Promise.all([
       this.loadUserNegativeSignals(userId),
       this.getMmrLambda(),
+      loadSessionAffinity(this.redis(), userId),
     ]);
 
     const viewerContext: ViewerContext = {
@@ -531,6 +533,11 @@ export class RecommendationService {
       negativeSignaledContent: negatives.contentIds,
       negativeSignaledAuthors: negatives.authorIds,
       negativeSignaledTopics: negatives.topics,
+      hasActiveSession: sessionAffinity.hasActiveSession,
+      sessionAuthors: sessionAffinity.sessionAuthors,
+      maxSessionAuthorWeight: sessionAffinity.maxSessionAuthorWeight,
+      sessionHashtags: sessionAffinity.sessionHashtags,
+      maxSessionHashtagWeight: sessionAffinity.maxSessionHashtagWeight,
     };
 
     const rawCandidates: FeedCandidateInput[] = [];

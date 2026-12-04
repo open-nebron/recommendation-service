@@ -16,6 +16,11 @@ export interface ViewerContext {
   negativeSignaledAuthors?: Set<string>;
   negativeSignaledContent?: Set<string>;
   negativeSignaledTopics?: Set<string>;
+  hasActiveSession?: boolean;
+  sessionAuthors?: Map<string, number>;
+  maxSessionAuthorWeight?: number;
+  sessionHashtags?: Map<string, number>;
+  maxSessionHashtagWeight?: number;
 }
 
 export interface ScoreBreakdown {
@@ -111,7 +116,36 @@ export function recencyScore(content: RankableContent, nowMs: number = Date.now(
 }
 
 /**
- * Author affinity for this viewer based on follow state and historical interactions.
+ * Computes session-based short-term interest signal in [0, 1] from active 30-min Redis state.
+ */
+export function sessionAffinityScore(content: RankableContent, viewerContext: ViewerContext): number {
+  if (!viewerContext.hasActiveSession) return 0;
+
+  const sessionAuthorWeight = viewerContext.sessionAuthors?.get(content.authorId) ?? 0;
+  const maxAuthor = viewerContext.maxSessionAuthorWeight ?? 0;
+  const authorSignal =
+    sessionAuthorWeight > 0 && maxAuthor > 0 ? sessionAuthorWeight / maxAuthor : 0;
+
+  let bestTagWeight = 0;
+  if (content.hashtags && content.hashtags.length > 0 && viewerContext.sessionHashtags) {
+    for (const rawTag of content.hashtags) {
+      const w = viewerContext.sessionHashtags.get(rawTag.replace(/^#/, '').toLowerCase()) ?? 0;
+      if (w > bestTagWeight) bestTagWeight = w;
+    }
+  }
+  const maxTag = viewerContext.maxSessionHashtagWeight ?? 0;
+  const tagSignal = bestTagWeight > 0 && maxTag > 0 ? bestTagWeight / maxTag : 0;
+
+  if (authorSignal > 0 && tagSignal > 0) {
+    return clamp01(0.7 * authorSignal + 0.3 * tagSignal);
+  }
+  if (authorSignal > 0) return clamp01(authorSignal);
+  if (tagSignal > 0) return clamp01(tagSignal);
+  return 0;
+}
+
+/**
+ * Author affinity for this viewer blending long-term affinity with 30-min session interest.
  */
 export function affinityScore(content: RankableContent, viewerContext: ViewerContext): number {
   if (viewerContext.negativeSignaledAuthors?.has(content.authorId)) {
@@ -124,18 +158,24 @@ export function affinityScore(content: RankableContent, viewerContext: ViewerCon
   const hasInteracted =
     weight > 0 || Boolean(viewerContext.interactedAuthors?.has(content.authorId));
 
-  let s = 0;
+  let longTerm = 0;
   if (isFollowed) {
-    s += 0.6;
+    longTerm += 0.6;
   }
   if (weight > 0 && maxWeight > 0) {
-    s += (weight / maxWeight) * 0.4;
+    longTerm += (weight / maxWeight) * 0.4;
   }
   if (!isFollowed && !hasInteracted) {
-    s += 0.2;
+    longTerm += 0.2;
+  }
+  longTerm = clamp01(longTerm);
+
+  if (!viewerContext.hasActiveSession) {
+    return longTerm;
   }
 
-  return clamp01(s);
+  const session = sessionAffinityScore(content, viewerContext);
+  return clamp01(0.75 * longTerm + 0.25 * session);
 }
 
 /**
