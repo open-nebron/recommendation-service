@@ -726,6 +726,7 @@ export function createAdminRoutes(
           const tagged = await tagReelMedia({
             videoUrl: reel.videoUrl,
             durationHintSec: reel.duration,
+            caption: reel.caption ?? existing?.caption ?? '',
           });
           if (!tagged) {
             results.push({ reelId, status: 'failed' });

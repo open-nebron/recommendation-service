@@ -7,6 +7,7 @@ import {
 import {
   buildMediaTags,
   cleanWhisperTranscript,
+  shouldTranscribeAudio,
 } from '../src/modules/embeddings/media-tagger.js';
 import { constructSourceText } from '../src/modules/embeddings/index.js';
 
@@ -112,12 +113,36 @@ describe('Session sequence reranker (2–3 swipe adaptation)', () => {
 });
 
 describe('Media tagger helpers', () => {
-  it('cleans Whisper filler markers and hallucination loops', () => {
+  it('cleans Whisper filler markers, unrelated scripts, music gibberish, and hallucination loops', () => {
     expect(cleanWhisperTranscript('[BLANK_AUDIO] (music) ♪')).toBe('');
+    expect(cleanWhisperTranscript('[너지 끝]')).toBe('');
+    expect(cleanWhisperTranscript('안녕하세요 반갑습니다')).toBe('');
+    expect(
+      cleanWhisperTranscript('Vish kadee bha jia jiteyya nahariyya', {
+        audioRms: 0.18,
+        silenceRatio: 0.09,
+        durationSec: 12.1,
+        caption: 'Damm This Songg!!!',
+      })
+    ).toBe('');
+    expect(cleanWhisperTranscript('Thank you for watching.')).toBe('');
     expect(cleanWhisperTranscript('you you you you you you you you')).toBe('');
+    expect(cleanWhisperTranscript('go home go home go home')).toBe('');
     expect(cleanWhisperTranscript(' [Music] Top 3 books you should never read ')).toBe(
       'Top 3 books you should never read'
     );
+    expect(cleanWhisperTranscript('Aaj hum baat karenge teen books ke baare mein')).toBe(
+      'Aaj hum baat karenge teen books ke baare mein'
+    );
+  });
+
+  it('skips wall-to-wall loud music tracks before invoking Whisper', () => {
+    expect(
+      shouldTranscribeAudio({ hasAudio: true, rms: 0.19, silenceRatio: 0.02, sampleCount: 160000 })
+    ).toBe(false);
+    expect(
+      shouldTranscribeAudio({ hasAudio: true, rms: 0.09, silenceRatio: 0.24, sampleCount: 160000 })
+    ).toBe(true);
   });
 
   it('builds readable audio/visual/motion tags and folds them into embedding text', () => {

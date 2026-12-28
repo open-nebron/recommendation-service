@@ -430,6 +430,7 @@ export async function handleRecommendationEvent(
           const tagged = await tagReelMedia({
             videoUrl,
             durationHintSec: typeof data.duration === 'number' ? data.duration : undefined,
+            caption,
           });
           if (!tagged) return;
           const now = new Date();
