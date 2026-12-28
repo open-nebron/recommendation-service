@@ -110,6 +110,18 @@ export interface ExperimentMetricsDocument {
   ctr: number;
 }
 
+export interface ReelMediaProfile {
+  durationSec: number;
+  hasAudio: boolean;
+  audioRms: number;
+  brightness: number;
+  saturation: number;
+  motionScore: number;
+  dominantTone: 'warm' | 'cool' | 'neutral';
+  taggedAt: Date;
+  tagVersion: string;
+}
+
 export interface ContentMetadataDocument {
   contentType: RecContentType;
   contentId: string;
@@ -117,6 +129,10 @@ export interface ContentMetadataDocument {
   title?: string | null;
   caption?: string | null;
   body?: string | null;
+  videoUrl?: string | null;
+  transcript?: string | null;
+  mediaTags?: string[];
+  mediaProfile?: ReelMediaProfile | null;
   hashtags: string[];
   createdAt: Date;
   updatedAt: Date;

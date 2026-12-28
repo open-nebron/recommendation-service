@@ -11,7 +11,8 @@ import {
 } from '../../plugins/mongo.js';
 import { deleteKeysByPattern, getRedisClient } from '../../plugins/redis.js';
 import { AppError, BadRequestError } from '../../utils/errors.js';
-import { getEmbeddingsHealthStatus } from '../embeddings/index.js';
+import { batchComputeEmbeddings, constructSourceText, getEmbeddingsHealthStatus } from '../embeddings/index.js';
+import { tagReelMedia } from '../embeddings/media-tagger.js';
 import { defaultRecommendationService, RecommendationService } from '../recommendations/service.js';
 import { runComputeEmbeddingsJob } from '../../jobs/compute-embeddings.js';
 import { runUpdateUserAffinityJob } from '../../jobs/update-user-affinity.js';
@@ -521,6 +522,8 @@ export function createAdminRoutes(
         const totalReels = Math.max(metaDocs.length, embDocs.length);
         const embeddedReels = embDocs.filter((e) => (e.embeddingDim ?? 0) > 0).length;
         const unembeddedReels = Math.max(0, totalReels - embeddedReels);
+        const taggedReels = metaDocs.filter((m) => Boolean(m.mediaProfile?.tagVersion)).length;
+        const transcriptsCount = metaDocs.filter((m) => Boolean(m.transcript && m.transcript.trim().length > 0)).length;
         const statMap = new Map(statDocs.map((s) => [s.reelId, s]));
 
         // Per-reel table
@@ -562,6 +565,10 @@ export function createAdminRoutes(
               embedded: Boolean(emb && (emb.embeddingDim ?? 0) > 0),
               embeddingProvider: emb?.embeddingProvider ?? 'none',
               embeddingDim: emb?.embeddingDim ?? 0,
+              mediaTagged: Boolean(meta?.mediaProfile?.tagVersion),
+              transcript: meta?.transcript || null,
+              mediaTags: meta?.mediaTags ?? [],
+              hasAudio: meta?.mediaProfile?.hasAudio ?? null,
               impressions: imps,
               completions,
               rewatches,
@@ -605,6 +612,9 @@ export function createAdminRoutes(
             embeddedReels,
             unembeddedReels,
             embeddingCoveragePct: totalReels > 0 ? Number(((embeddedReels / totalReels) * 100).toFixed(1)) : 0,
+            taggedReels,
+            transcriptsCount,
+            mediaCoveragePct: totalReels > 0 ? Number(((taggedReels / totalReels) * 100).toFixed(1)) : 0,
             watchEventsInRange: eventCount,
             allTimeImpressions: allTimeImps,
             avgWatchSec: eventCount > 0 ? Number((totalWatchSec / eventCount).toFixed(2)) : 0,
@@ -656,6 +666,140 @@ export function createAdminRoutes(
       async () => {
         const res = await runComputeEmbeddingsJob({ lookbackHours: 24 * 365, batchSize: 20 });
         return { ok: true, ...res };
+      }
+    );
+
+    app.post(
+      '/admin/reels-ml/tag-media',
+      {
+        preHandler: [jobLimit],
+        schema: {
+          description:
+            'Run local Whisper transcription + ffmpeg frame/audio tagging on reels and rebuild enriched Xenova embeddings',
+          tags: ['Admin'],
+          security: [{ internalToken: [] }],
+        },
+      },
+      async (request) => {
+        const body = z
+          .object({
+            force: z.boolean().default(false),
+            limit: z.coerce.number().int().min(1).max(50).default(20),
+          })
+          .parse(request.body ?? {});
+
+        const db = getDb();
+        const deps = service.getDependencies();
+        const trending = await deps.coreClient.getTrending(50, []).catch(() => ({ posts: [], reels: [] }));
+        const metaCol = getContentMetadataCollection(db);
+        const embCol = getContentEmbeddingsCollection(db);
+
+        const existingMeta = await metaCol.find({ contentType: 'reel' }).toArray().catch(() => []);
+        const metaMap = new Map(existingMeta.map((m) => [m.contentId, m]));
+
+        const results: Array<{
+          reelId: string;
+          status: 'tagged' | 'skipped' | 'failed';
+          transcript?: string;
+          mediaTags?: string[];
+          embeddingDim?: number;
+        }> = [];
+
+        let taggedCount = 0;
+        for (const reel of (trending.reels ?? []).slice(0, body.limit)) {
+          const reelId = reel.id || reel.reelId;
+          if (!reelId || !reel.videoUrl) {
+            results.push({ reelId: reelId || 'unknown', status: 'skipped' });
+            continue;
+          }
+          const existing = metaMap.get(reelId);
+          if (!body.force && existing?.mediaProfile?.tagVersion) {
+            results.push({
+              reelId,
+              status: 'skipped',
+              transcript: existing.transcript || undefined,
+              mediaTags: existing.mediaTags,
+            });
+            continue;
+          }
+
+          const tagged = await tagReelMedia({
+            videoUrl: reel.videoUrl,
+            durationHintSec: reel.duration,
+          });
+          if (!tagged) {
+            results.push({ reelId, status: 'failed' });
+            continue;
+          }
+
+          const now = new Date();
+          const caption = reel.caption ?? existing?.caption ?? '';
+          const hashtags = Array.isArray(reel.hashtags) && reel.hashtags.length > 0
+            ? reel.hashtags
+            : (existing?.hashtags ?? []);
+
+          await metaCol.updateOne(
+            { contentType: 'reel', contentId: reelId },
+            {
+              $set: {
+                authorId: reel.authorId || existing?.authorId || '',
+                caption,
+                hashtags,
+                videoUrl: reel.videoUrl,
+                transcript: tagged.transcript,
+                mediaTags: tagged.mediaTags,
+                mediaProfile: tagged.mediaProfile,
+                updatedAt: now,
+              },
+              $setOnInsert: {
+                contentType: 'reel',
+                contentId: reelId,
+                createdAt: reel.createdAt ? new Date(reel.createdAt) : now,
+              },
+            },
+            { upsert: true }
+          );
+
+          const sourceText = constructSourceText({
+            contentType: 'reel',
+            caption,
+            hashtags,
+            transcript: tagged.transcript,
+            mediaTags: tagged.mediaTags,
+          });
+          const [emb] = await batchComputeEmbeddings([sourceText], { db });
+          if (emb && emb.dim > 0) {
+            await embCol.updateOne(
+              { contentType: 'reel', contentId: reelId },
+              {
+                $set: {
+                  embedding: emb.embedding,
+                  embeddingDim: emb.dim,
+                  embeddingProvider: emb.provider,
+                  hash: emb.hash,
+                  updatedAt: now,
+                },
+              },
+              { upsert: true }
+            );
+          }
+
+          taggedCount += 1;
+          results.push({
+            reelId,
+            status: 'tagged',
+            transcript: tagged.transcript || undefined,
+            mediaTags: tagged.mediaTags,
+            embeddingDim: emb?.dim ?? 0,
+          });
+        }
+
+        return {
+          ok: true,
+          processed: results.length,
+          taggedCount,
+          results,
+        };
       }
     );
   };

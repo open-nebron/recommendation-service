@@ -73,6 +73,8 @@ export async function runComputeEmbeddingsJob(
         title: item.title,
         caption: item.caption,
         body: item.body,
+        transcript: item.transcript,
+        mediaTags: item.mediaTags,
         hashtags: item.hashtags,
       })
     );

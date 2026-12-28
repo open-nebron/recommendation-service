@@ -28,6 +28,8 @@ export interface SourceTextInput {
   title?: string | null;
   caption?: string | null;
   body?: string | null;
+  transcript?: string | null;
+  mediaTags?: string[];
   hashtags?: string[];
 }
 
@@ -36,10 +38,15 @@ export function constructSourceText(item: SourceTextInput): string {
     .map((tag) => tag.trim())
     .filter(Boolean)
     .join(' ');
+  const cleanMediaTags = (item.mediaTags ?? [])
+    .map((tag) => tag.trim())
+    .filter(Boolean)
+    .join(' ');
 
   if (item.contentType === 'reel') {
     const caption = (item.caption ?? item.title ?? item.body ?? '').slice(0, 500).trim();
-    return [caption, cleanTags].filter(Boolean).join(' ').trim();
+    const transcript = (item.transcript ?? '').slice(0, 600).trim();
+    return [caption, cleanTags, transcript, cleanMediaTags].filter(Boolean).join(' ').trim();
   }
 
   const titleOrCaption = (item.title ?? item.caption ?? '').slice(0, 500).trim();

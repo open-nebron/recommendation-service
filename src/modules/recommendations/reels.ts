@@ -2,6 +2,7 @@ import type { Db } from 'mongodb';
 import type { Redis } from 'ioredis';
 import {
   getContentEmbeddingsCollection,
+  getContentMetadataCollection,
   getNegativeSignalsCollection,
   getUserContentAffinityCollection,
   getUserInteractionsCollection,
@@ -9,6 +10,12 @@ import {
 import { cosineSimilarity } from '../../utils/math.js';
 import { mmrRerank } from '../ranking/mmr.js';
 import { loadSessionAffinity, updateStreamingAffinity } from '../affinity/streaming.js';
+import {
+  buildSessionRerankContext,
+  computeSessionBoostForReel,
+  loadSessionReelSequence,
+  pushSessionReelEvent,
+} from './session-reranker.js';
 import type { CoreBackendClient, CoreReelItem } from './core-client.js';
 
 export const REEL_WATCH_EVENTS_COL = 'reel_watch_events';
@@ -80,6 +87,8 @@ export interface RankedReelItem {
     similarity: number;
     recency: number;
     unseenBoost: number;
+    sessionBoost: number;
+    semanticMomentum: number;
     exploration: number;
   };
 }
@@ -90,6 +99,7 @@ export interface ReelsFeedResponse {
   cursor: string | null;
   modelVersion: string;
   isColdStart: boolean;
+  sessionEventsCount: number;
 }
 
 function clamp01(v: number): number {
@@ -131,7 +141,7 @@ export async function recordReelEvent(params: {
   input: ReelWatchEventInput;
   db: Db;
   redis: Redis | null;
-}): Promise<{ recorded: true; eventType: ReelEventType; completionRate: number }> {
+}): Promise<{ recorded: true; eventType: ReelEventType; completionRate: number; sessionSequenceLength: number }> {
   const { userId, input, db, redis } = params;
   const now = new Date();
   const watchTimeSec = Math.max(0, Math.min(300, Number(input.watchTimeSec) || 0));
@@ -261,7 +271,21 @@ export async function recordReelEvent(params: {
       .catch(() => {});
   }
 
-  return { recorded: true, eventType, completionRate };
+  // 5. Append to rolling 20-swipe session sequence for instant 2–3 swipe re-ranking
+  const sessionSequenceLength = await pushSessionReelEvent(redis, userId, {
+    reelId: input.reelId,
+    authorId: input.authorId ?? null,
+    hashtags: (input.hashtags ?? []).map((h) => h.replace(/^#/, '').toLowerCase()).filter(Boolean),
+    eventType,
+    completionRate,
+    durationSec,
+    isComplete,
+    isRewatch,
+    isFastSkip,
+    at: now.getTime(),
+  });
+
+  return { recorded: true, eventType, completionRate, sessionSequenceLength };
 }
 
 /**
@@ -287,6 +311,7 @@ export async function getReelsFeed(params: {
     affinityDoc,
     negDocs,
     sessionState,
+    sessionSeq,
     seenIdsRaw,
     weightsCfg,
     trendingRes,
@@ -296,6 +321,7 @@ export async function getReelsFeed(params: {
     getUserContentAffinityCollection(db).findOne({ userId }).catch(() => null),
     getNegativeSignalsCollection(db).find({ userId }).toArray().catch(() => []),
     loadSessionAffinity(redis, userId),
+    loadSessionReelSequence(redis, userId),
     redis ? redis.smembers(`${REEL_SEEN_KEY_PREFIX}${userId}`).catch(() => [] as string[]) : Promise.resolve([] as string[]),
     loadReelWeights(redis),
     coreClient.getTrending(50, [], userId).catch(() => ({ posts: [], reels: [] })),
@@ -330,20 +356,40 @@ export async function getReelsFeed(params: {
       cursor: null,
       modelVersion: weightsCfg.version,
       isColdStart: true,
+      sessionEventsCount: sessionSeq.length,
     };
   }
 
   const reelIds = candidates.map((r) => r.id);
-  const [statDocs, embDocs] = await Promise.all([
+  const allEmbIds = Array.from(new Set([...reelIds, ...sessionSeq.map((ev) => ev.reelId)]));
+  const [statDocs, embDocs, metaTagDocs] = await Promise.all([
     db.collection<ReelMlStatsDoc>(REEL_STATS_COL).find({ reelId: { $in: reelIds } }).toArray().catch(() => []),
     getContentEmbeddingsCollection(db)
-      .find({ contentType: 'reel', contentId: { $in: reelIds }, embeddingDim: { $gt: 0 } })
+      .find({ contentType: 'reel', contentId: { $in: allEmbIds }, embeddingDim: { $gt: 0 } })
+      .toArray()
+      .catch(() => []),
+    getContentMetadataCollection(db)
+      .find(
+        { contentType: 'reel', contentId: { $in: allEmbIds } },
+        { projection: { contentId: 1, hashtags: 1, mediaTags: 1 } }
+      )
       .toArray()
       .catch(() => []),
   ]);
 
   const statMap = new Map(statDocs.map((s) => [s.reelId, s]));
   const embMap = new Map(embDocs.map((e) => [e.contentId, e.embedding]));
+  const tagMap = new Map<string, string[]>();
+  for (const m of metaTagDocs) {
+    const merged = [
+      ...(Array.isArray(m.hashtags) ? m.hashtags : []),
+      ...(Array.isArray(m.mediaTags) ? m.mediaTags : []),
+    ]
+      .map((t) => String(t).trim().toLowerCase())
+      .filter(Boolean);
+    if (merged.length > 0) tagMap.set(m.contentId, merged);
+  }
+  const sessionCtx = buildSessionRerankContext(sessionSeq, embMap, tagMap);
 
   const topAuthors = new Map<string, number>();
   let maxAuthorWeight = 0;
@@ -353,7 +399,8 @@ export async function getReelsFeed(params: {
   }
   const userEmb = affinityDoc?.embedding ?? [];
 
-  const isColdStart = !affinityDoc && !sessionState.hasActiveSession && seenSet.size === 0;
+  const isColdStart =
+    !affinityDoc && !sessionState.hasActiveSession && sessionSeq.length === 0 && seenSet.size === 0;
   const w = weightsCfg.weights;
 
   const scored = candidates.map((reel) => {
@@ -400,6 +447,21 @@ export async function getReelsFeed(params: {
     // Unseen boost so fresh Reels always surface above already-watched ones
     const unseenBoost = seenSet.has(reel.id) ? 0 : 0.22;
 
+    // Live 20-swipe session sequence re-ranking (adapts noticeably in 2–3 swipes)
+    const candidateTags = Array.from(
+      new Set([
+        ...(reel.hashtags ?? []).map((h) => h.replace(/^#/, '').toLowerCase()),
+        ...(tagMap.get(reel.id) ?? []),
+      ])
+    );
+    const sessionScore = computeSessionBoostForReel(sessionCtx, {
+      reelId: reel.id,
+      authorId: reel.authorId,
+      tags: candidateTags,
+      durationSec: reel.duration,
+      embedding: rEmb,
+    });
+
     // Deterministic slight exploration jitter per hour
     const hash = Array.from(`${userId}:${reel.id}:${Math.floor(nowMs / 3_600_000)}`).reduce(
       (acc, ch) => (acc * 31 + ch.charCodeAt(0)) % 1000,
@@ -416,26 +478,32 @@ export async function getReelsFeed(params: {
       w.similarity * similarity +
       w.recency * recency +
       unseenBoost +
+      sessionScore.sessionBoost +
       w.exploration * exploration;
 
-    const reason: RankedReelItem['reason'] = isFollowed
-      ? 'following'
-      : similarity >= 0.65
+    const reason: RankedReelItem['reason'] =
+      sessionScore.sessionBoost >= 0.1
         ? 'similar_interest'
-        : !seenSet.has(reel.id)
-          ? 'unseen'
-          : velocity >= 0.4
-            ? 'trending'
-            : 'discovery';
+        : isFollowed
+          ? 'following'
+          : similarity >= 0.65
+            ? 'similar_interest'
+            : !seenSet.has(reel.id)
+              ? 'unseen'
+              : velocity >= 0.4
+                ? 'trending'
+                : 'discovery';
 
     const reasonLabel =
-      reason === 'following'
-        ? 'From someone you follow'
-        : reason === 'similar_interest'
-          ? 'Matches your vibe'
-          : reason === 'trending'
-            ? 'Trending now'
-            : 'Picked for you';
+      sessionScore.sessionBoost >= 0.1
+        ? 'Matches what you just watched'
+        : reason === 'following'
+          ? 'From someone you follow'
+          : reason === 'similar_interest'
+            ? 'Matches your vibe'
+            : reason === 'trending'
+              ? 'Trending now'
+              : 'Picked for you';
 
     return {
       contentType: 'reel' as const,
@@ -455,6 +523,8 @@ export async function getReelsFeed(params: {
         similarity,
         recency,
         unseenBoost,
+        sessionBoost: sessionScore.sessionBoost,
+        semanticMomentum: sessionScore.semanticMomentum,
         exploration,
       },
     };
@@ -471,5 +541,6 @@ export async function getReelsFeed(params: {
     cursor: hasMore ? Buffer.from(String(offset + limit), 'utf8').toString('base64url') : null,
     modelVersion: weightsCfg.version,
     isColdStart,
+    sessionEventsCount: sessionSeq.length,
   };
 }

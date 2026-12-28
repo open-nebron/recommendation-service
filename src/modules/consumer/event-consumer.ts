@@ -3,6 +3,7 @@ import type { Db } from 'mongodb';
 import { Redis } from 'ioredis';
 import { env } from '../../config/env.js';
 import {
+  getContentEmbeddingsCollection,
   getContentMetadataCollection,
   getDb,
   getUserInteractionsCollection,
@@ -11,6 +12,8 @@ import {
 } from '../../plugins/mongo.js';
 import { deleteKeysByPattern, getRedisClient } from '../../plugins/redis.js';
 import { updateStreamingAffinity } from '../affinity/streaming.js';
+import { batchComputeEmbeddings, constructSourceText } from '../embeddings/index.js';
+import { tagReelMedia } from '../embeddings/media-tagger.js';
 
 export interface ParsedStreamEvent {
   id: string;
@@ -400,23 +403,74 @@ export async function handleRecommendationEvent(
 
     case 'core.reel.created': {
       if (!data.reelId) return true;
+      const reelId = String(data.reelId);
       const caption = typeof data.caption === 'string' ? data.caption : '';
       const hashtags = extractHashtags(caption, data.hashtags);
+      const videoUrl = typeof data.videoUrl === 'string' && data.videoUrl.trim() ? data.videoUrl.trim() : null;
       const createdAt = toDate(data.createdAt ?? data.at);
 
       await getContentMetadataCollection(db).updateOne(
-        { contentType: 'reel', contentId: String(data.reelId) },
+        { contentType: 'reel', contentId: reelId },
         {
           $set: {
             authorId: String(data.authorId ?? ''),
             caption,
             hashtags,
+            ...(videoUrl ? { videoUrl } : {}),
             createdAt,
             updatedAt: new Date(),
           },
         },
         { upsert: true }
       );
+
+      // Fire-and-forget local Whisper + frame tagging so newly uploaded reels get rich embeddings
+      if (videoUrl) {
+        void (async () => {
+          const tagged = await tagReelMedia({
+            videoUrl,
+            durationHintSec: typeof data.duration === 'number' ? data.duration : undefined,
+          });
+          if (!tagged) return;
+          const now = new Date();
+          await getContentMetadataCollection(db).updateOne(
+            { contentType: 'reel', contentId: reelId },
+            {
+              $set: {
+                transcript: tagged.transcript,
+                mediaTags: tagged.mediaTags,
+                mediaProfile: tagged.mediaProfile,
+                updatedAt: now,
+              },
+            }
+          );
+          const sourceText = constructSourceText({
+            contentType: 'reel',
+            caption,
+            hashtags,
+            transcript: tagged.transcript,
+            mediaTags: tagged.mediaTags,
+          });
+          const [emb] = await batchComputeEmbeddings([sourceText], { db });
+          if (emb && emb.dim > 0) {
+            await getContentEmbeddingsCollection(db).updateOne(
+              { contentType: 'reel', contentId: reelId },
+              {
+                $set: {
+                  embedding: emb.embedding,
+                  embeddingDim: emb.dim,
+                  embeddingProvider: emb.provider,
+                  hash: emb.hash,
+                  updatedAt: now,
+                },
+              },
+              { upsert: true }
+            );
+          }
+        })().catch((err) => {
+          console.warn('[Consumer] Auto media tagging failed for reel', reelId, err?.message || err);
+        });
+      }
       return true;
     }
 

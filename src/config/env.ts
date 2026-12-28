@@ -26,6 +26,15 @@ const envSchema = z
     OPENAI_API_KEY: optionalNonEmptyString,
     EMBEDDINGS_MODEL: z.string().min(1).default('text-embedding-3-small'),
     XENOVA_MODEL: z.string().min(1).default('Xenova/all-MiniLM-L6-v2'),
+    MEDIA_TAGGING_ENABLED: z
+      .preprocess((v) => v !== 'false' && v !== false && v !== '0', z.boolean())
+      .default(true),
+    WHISPER_ENABLED: z
+      .preprocess((v) => v !== 'false' && v !== false && v !== '0', z.boolean())
+      .default(true),
+    WHISPER_MODEL: z.string().min(1).default('Xenova/whisper-tiny'),
+    MEDIA_MAX_BYTES: z.coerce.number().int().positive().default(40 * 1024 * 1024),
+    MEDIA_MAX_DURATION_SEC: z.coerce.number().int().positive().default(30),
     CACHE_TTL_SECONDS: z.coerce.number().int().positive().default(600),
     COLD_START_THRESHOLD: z.coerce.number().int().min(1).default(5),
   })

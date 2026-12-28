@@ -22,7 +22,7 @@ FROM node:20-slim AS runner
 WORKDIR /app
 
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends wget ca-certificates \
+  && apt-get install -y --no-install-recommends wget ca-certificates ffmpeg \
   && rm -rf /var/lib/apt/lists/* \
   && groupadd -g 1001 appgroup \
   && useradd -u 1001 -g appgroup -m -s /bin/sh appuser \
