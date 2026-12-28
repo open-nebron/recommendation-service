@@ -47,6 +47,7 @@ export async function runComputeEmbeddingsJob(
   const existing = await getContentEmbeddingsCollection(db)
     .find(
       {
+        embeddingDim: { $gt: 0 },
         $or: recentItems.map((item) => ({
           contentType: item.contentType,
           contentId: item.contentId,

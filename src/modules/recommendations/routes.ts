@@ -2,6 +2,18 @@ import type { FastifyInstance, FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
 import { authenticateJwt } from '../../plugins/jwt.js';
 import { defaultRecommendationService, RecommendationService } from './service.js';
+import { getReelsFeed, recordReelEvent } from './reels.js';
+
+const reelEventSchema = z.object({
+  reelId: z.string().min(1),
+  authorId: z.string().optional(),
+  hashtags: z.array(z.string()).optional(),
+  eventType: z.enum(['watch', 'skip_fast', 'rewatch', 'not_interested']).optional(),
+  watchTimeSec: z.coerce.number().min(0).max(300),
+  durationSec: z.coerce.number().min(1).max(300).default(15),
+  loops: z.coerce.number().int().min(0).max(50).optional(),
+  source: z.string().optional(),
+});
 
 const feedQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(50).default(20),
@@ -169,6 +181,86 @@ export function createRecommendationRoutes(
           query.contentId,
           query.limit
         );
+      }
+    );
+
+    app.get(
+      '/recommendations/reels',
+      {
+        schema: {
+          description:
+            'Dedicated personalized Reels feed ranked by completion rate, rewatch rate, skip penalty, affinity, embeddings, and MMR diversity',
+          tags: ['Recommendations'],
+          security: [{ bearerAuth: [] }],
+          querystring: {
+            type: 'object',
+            properties: {
+              limit: { type: 'integer', minimum: 1, maximum: 50, default: 15 },
+              cursor: { type: 'string' },
+            },
+          },
+        },
+      },
+      async (request) => {
+        const query = z
+          .object({
+            limit: z.coerce.number().int().min(1).max(50).default(15),
+            cursor: z.string().optional(),
+          })
+          .parse(request.query ?? {});
+        const deps = service.getDependencies();
+        const { getDb } = await import('../../plugins/mongo.js');
+        const { getRedisClient } = await import('../../plugins/redis.js');
+        const db = deps.db ?? getDb();
+        let redis = deps.redis ?? null;
+        if (!redis) {
+          try {
+            redis = getRedisClient();
+          } catch {
+            redis = null;
+          }
+        }
+        return getReelsFeed({
+          userId: request.user!.userId,
+          limit: query.limit,
+          cursor: query.cursor,
+          db,
+          redis,
+          coreClient: deps.coreClient,
+        });
+      }
+    );
+
+    app.post(
+      '/recommendations/reels/events',
+      {
+        schema: {
+          description:
+            'Ingest Reels watch telemetry (watch_time, completion_rate, rewatch, skip_fast, not_interested)',
+          tags: ['Recommendations'],
+          security: [{ bearerAuth: [] }],
+        },
+      },
+      async (request) => {
+        const body = reelEventSchema.parse(request.body ?? {});
+        const deps = service.getDependencies();
+        const { getDb } = await import('../../plugins/mongo.js');
+        const { getRedisClient } = await import('../../plugins/redis.js');
+        const db = deps.db ?? getDb();
+        let redis = deps.redis ?? null;
+        if (!redis) {
+          try {
+            redis = getRedisClient();
+          } catch {
+            redis = null;
+          }
+        }
+        return recordReelEvent({
+          userId: request.user!.userId,
+          input: body,
+          db,
+          redis,
+        });
       }
     );
   };
